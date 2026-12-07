@@ -16,9 +16,11 @@ import {
   Globe,
   EyeOff,
   Lock,
-  ExternalLink
+  ExternalLink,
+  RefreshCw,
+  AlertTriangle
 } from 'lucide-react';
-import { formatJobSalary, validateJobPayload } from '../../utils/jobUtils';
+import { formatJobSalary, validateJobPayload, normalizeJobStatus } from '../../utils/jobUtils';
 import '../styles/admin.css';
 
 const DEFAULT_JOB = {
@@ -40,7 +42,7 @@ const DEFAULT_JOB = {
 };
 
 const Jobs = () => {
-  const { jobs, addJob, updateJob, setJobStatus, deleteJob, loading } = useAdmin();
+  const { jobs, addJob, updateJob, setJobStatus, deleteJob, loading, refreshData, storageHealth } = useAdmin();
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
   const [feedback, setFeedback] = useState(null);
@@ -103,7 +105,8 @@ const Jobs = () => {
       openings: job.openings || 1,
       application_deadline: job.application_deadline || '',
       experience: job.experience || '',
-      department: job.department || job.category || 'Engineering'
+      department: job.department || job.category || 'Engineering',
+      status: normalizeJobStatus(job.status, 'Draft')
     });
     setViewState('edit');
   };
@@ -429,17 +432,33 @@ const Jobs = () => {
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: '12px', marginTop: '32px', borderTop: '1px solid var(--border-color)', paddingTop: '20px' }}>
             <button type="button" className="btn-secondary" onClick={() => setViewState('list')} disabled={submitting}>Cancel</button>
-            <button type="button" className="btn-secondary" onClick={() => handleSaveJob('Draft')} disabled={submitting}>
-              {submitting ? 'Saving...' : 'Save as Draft'}
-            </button>
-            {viewState === 'edit' && (
-              <button type="button" className="btn-secondary" style={{ color: 'var(--danger)' }} onClick={() => handleSaveJob('Closed')} disabled={submitting}>
-                {submitting ? 'Saving...' : 'Close Job'}
-              </button>
+            {viewState === 'create' ? (
+              <>
+                <button type="button" className="btn-secondary" onClick={() => handleSaveJob('Draft')} disabled={submitting}>
+                  {submitting ? 'Saving...' : 'Save as Draft'}
+                </button>
+                <button type="button" className="btn-primary" onClick={() => handleSaveJob('Published')} disabled={submitting}>
+                  {submitting ? 'Publishing...' : 'Publish Job'}
+                </button>
+              </>
+            ) : (
+              <>
+                <button type="button" className="btn-secondary" onClick={() => handleSaveJob('Draft')} disabled={submitting}>
+                  {submitting ? 'Saving...' : 'Move to Draft'}
+                </button>
+                <button type="button" className="btn-secondary" style={{ color: 'var(--danger)' }} onClick={() => handleSaveJob('Closed')} disabled={submitting}>
+                  {submitting ? 'Saving...' : 'Close Job'}
+                </button>
+                <button type="button" className="btn-primary" onClick={() => handleSaveJob(currentJob.status || 'Published')} disabled={submitting}>
+                  {submitting ? 'Saving...' : `Save Changes (${currentJob.status || 'Published'})`}
+                </button>
+                {currentJob.status !== 'Published' && (
+                  <button type="button" className="btn-primary" style={{ backgroundColor: 'var(--success)' }} onClick={() => handleSaveJob('Published')} disabled={submitting}>
+                    {submitting ? 'Publishing...' : 'Save & Publish'}
+                  </button>
+                )}
+              </>
             )}
-            <button type="button" className="btn-primary" onClick={() => handleSaveJob('Published')} disabled={submitting}>
-              {submitting ? 'Publishing...' : viewState === 'edit' ? 'Save Changes & Publish' : 'Publish Job'}
-            </button>
           </div>
         </div>
       </div>
@@ -535,6 +554,9 @@ const Jobs = () => {
           <p style={{ margin: 0, color: 'var(--text-muted)', fontSize: '0.875rem' }}>Manage, create, publish and track all job openings.</p>
         </div>
         <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+          <button className="btn-secondary" onClick={refreshData} disabled={loading} title="Refresh from database">
+            <RefreshCw size={16} /> Refresh
+          </button>
           <button className="btn-secondary" onClick={() => setShowArchived(!showArchived)}>
             {showArchived ? 'View Active Jobs' : `View Archived (${archivedJobs.length})`}
           </button>
@@ -546,6 +568,26 @@ const Jobs = () => {
           </button>
         </div>
       </div>
+
+      {storageHealth && storageHealth.storageMode === 'vercel-tmp-json' && !storageHealth.persistentRemote && (
+        <div style={{
+          padding: '12px 16px',
+          marginBottom: '20px',
+          borderRadius: '8px',
+          backgroundColor: '#fffbeb',
+          color: '#92400e',
+          border: '1px solid #fde68a',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '10px',
+          fontSize: '0.875rem'
+        }}>
+          <AlertTriangle size={18} style={{ flexShrink: 0 }} />
+          <span>
+            <strong>Serverless Temporary Storage Active:</strong> Configure Upstash/Vercel KV (<code>KV_REST_API_URL</code> &amp; <code>KV_REST_API_TOKEN</code>) or an active Supabase project in Vercel Environment Variables to persist changes across serverless cold starts and deployments.
+          </span>
+        </div>
+      )}
 
       {feedback && (
         <div style={{

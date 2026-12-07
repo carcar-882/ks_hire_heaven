@@ -5,6 +5,8 @@ import fs from 'fs';
 import crypto from 'crypto';
 import {
   normalizeJobRecord,
+  normalizeJobStatus,
+  mergeJobUpdate,
   validateJobPayload,
   isJobPubliclyAvailable,
   isJobExpired,
@@ -157,8 +159,13 @@ const ensureStoreShape = (data = {}) => ({
 const readStore = async () => {
   if (hasRemoteKV) {
     try {
-      const res = await fetch(`${KV_URL.replace(/\/$/, '')}/get/${encodeURIComponent(KV_DB_KEY)}`, {
-        headers: { Authorization: `Bearer ${KV_TOKEN}` }
+      const res = await fetch(`${KV_URL.replace(/\/$/, '')}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${KV_TOKEN}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(['GET', KV_DB_KEY])
       });
       if (res.ok) {
         const json = await res.json();
@@ -179,6 +186,34 @@ const readStore = async () => {
     }
   }
 
+  if (hasRemoteSupabase) {
+    try {
+      const base = SUPA_URL.replace(/\/$/, '');
+      const headers = {
+        apikey: SUPA_KEY,
+        Authorization: `Bearer ${SUPA_KEY}`
+      };
+      const [jobsRes, appsRes] = await Promise.all([
+        fetch(`${base}/rest/v1/jobs?select=*`, { headers }),
+        fetch(`${base}/rest/v1/applications?select=*`, { headers })
+      ]);
+      if (jobsRes.ok) {
+        const jobsData = await jobsRes.json();
+        const appsData = appsRes.ok ? await appsRes.json() : [];
+        if (Array.isArray(jobsData)) {
+          const seed = readSeedFromDisk();
+          return ensureStoreShape({
+            ...seed,
+            jobs: jobsData,
+            applications: Array.isArray(appsData) ? appsData : seed.applications
+          });
+        }
+      }
+    } catch (err) {
+      console.warn('Supabase read fallback to disk:', err?.message);
+    }
+  }
+
   return readSeedFromDisk();
 };
 
@@ -186,13 +221,13 @@ const writeStore = async (storeData) => {
   const normalizedStore = ensureStoreShape(storeData);
 
   if (hasRemoteKV) {
-    const res = await fetch(`${KV_URL.replace(/\/$/, '')}/set/${encodeURIComponent(KV_DB_KEY)}`, {
+    const res = await fetch(`${KV_URL.replace(/\/$/, '')}`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${KV_TOKEN}`,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify(normalizedStore)
+      body: JSON.stringify(['SET', KV_DB_KEY, JSON.stringify(normalizedStore)])
     });
     if (!res.ok) {
       throw new Error(`Remote KV write failed with status ${res.status}`);
@@ -203,7 +238,7 @@ const writeStore = async (storeData) => {
   try {
     fs.writeFileSync(activeDbPath, JSON.stringify(normalizedStore, null, 2), 'utf8');
   } catch (fsErr) {
-    if (!hasRemoteKV) {
+    if (!hasRemoteKV && !hasRemoteSupabase) {
       throw new Error(`Database disk write failed: ${fsErr?.message}`);
     }
   }
@@ -540,16 +575,22 @@ const handleCreateJob = async (req, res) => {
       uniqueJobId = `${baseSlug}-${Date.now().toString(36)}-${Math.floor(Math.random() * 1000)}`;
     }
 
+    const incomingStatus = normalizeJobStatus(
+      incoming.status ?? incoming.jobStatus ?? incoming.job_status,
+      'Draft'
+    );
+
     const candidate = normalizeJobRecord(
       {
         ...incoming,
         id: incoming.id || `job_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
         job_id: uniqueJobId,
-        status: incoming.status || 'Draft',
+        status: incomingStatus,
         created_at: nowIso,
         updated_at: nowIso
       },
-      store.jobs.length
+      store.jobs.length,
+      { defaultStatus: incomingStatus }
     );
 
     const validation = validateJobPayload(candidate);
@@ -561,10 +602,14 @@ const handleCreateJob = async (req, res) => {
     }
 
     store.jobs.unshift(candidate);
-    await writeStore(store);
+    const savedStore = await writeStore(store);
     await syncJobToSupabase('create', candidate);
 
-    res.status(201).json(candidate);
+    // Verify persisted record from written store
+    const verifiedIdx = findJobIndex(savedStore.jobs, candidate.id);
+    const verifiedJob = verifiedIdx !== -1 ? savedStore.jobs[verifiedIdx] : candidate;
+
+    res.status(201).json(verifiedJob);
   } catch (err) {
     res.status(500).json({ error: 'Failed to create job: ' + (err?.message || err) });
   }
@@ -581,21 +626,8 @@ const handleUpdateJob = async (req, res) => {
     const existing = store.jobs[idx];
     const incoming = req.body || {};
 
-    // Preserve immutable primary id and created_at; strip archived_at when explicitly unarchiving
-    const mergedRaw = {
-      ...existing,
-      ...incoming,
-      id: existing.id,
-      job_id: incoming.job_id || existing.job_id || existing.id,
-      created_at: existing.created_at || incoming.created_at || new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    };
-
-    if (incoming.archived_at === null || (incoming.status && incoming.status !== 'Archived' && !('archived_at' in incoming))) {
-      delete mergedRaw.archived_at;
-    }
-
-    const updated = normalizeJobRecord(mergedRaw, idx);
+    // Safely merge partial or full update without ever resetting status to Draft
+    const updated = mergeJobUpdate(existing, incoming, idx);
     const validation = validateJobPayload(updated);
     if (!validation.valid) {
       return res.status(400).json({
@@ -605,10 +637,13 @@ const handleUpdateJob = async (req, res) => {
     }
 
     store.jobs[idx] = updated;
-    await writeStore(store);
+    const savedStore = await writeStore(store);
     await syncJobToSupabase('update', updated, updated.job_id);
 
-    res.json(updated);
+    const verifiedIdx = findJobIndex(savedStore.jobs, updated.id);
+    const verifiedJob = verifiedIdx !== -1 ? savedStore.jobs[verifiedIdx] : updated;
+
+    res.json(verifiedJob);
   } catch (err) {
     res.status(500).json({ error: 'Failed to update job: ' + (err?.message || err) });
   }
@@ -622,20 +657,36 @@ const handleStatusAction = (targetStatus) => async (req, res) => {
       return res.status(404).json({ error: 'Job posting not found.' });
     }
 
-    const existing = { ...store.jobs[idx] };
-    delete existing.archived_at;
-    existing.status = targetStatus;
-    existing.updated_at = new Date().toISOString();
+    const normalizedTarget = normalizeJobStatus(targetStatus, 'Draft');
+    const updated = mergeJobUpdate(
+      store.jobs[idx],
+      {
+        status: normalizedTarget,
+        archived_at: normalizedTarget === 'Archived' ? new Date().toISOString() : null
+      },
+      idx
+    );
 
-    const updated = normalizeJobRecord(existing, idx);
     store.jobs[idx] = updated;
-    await writeStore(store);
+    const savedStore = await writeStore(store);
     await syncJobToSupabase('update', updated, updated.job_id);
 
-    res.json(updated);
+    const verifiedIdx = findJobIndex(savedStore.jobs, updated.id);
+    const verifiedJob = verifiedIdx !== -1 ? savedStore.jobs[verifiedIdx] : updated;
+
+    res.json(verifiedJob);
   } catch (err) {
     res.status(500).json({ error: `Failed to set status to ${targetStatus}: ` + (err?.message || err) });
   }
+};
+
+const handlePatchJobStatus = async (req, res) => {
+  const requestedStatus = req.body?.status ?? req.body?.jobStatus ?? req.body?.job_status;
+  const normalizedTarget = normalizeJobStatus(requestedStatus, null);
+  if (!normalizedTarget) {
+    return res.status(400).json({ error: 'Valid job status (Draft, Published, Closed, Archived) is required.' });
+  }
+  return handleStatusAction(normalizedTarget)(req, res);
 };
 
 const handleDeleteJob = async (req, res) => {
@@ -675,6 +726,8 @@ server.post('/jobs/:id/unpublish', requireAdmin, handleStatusAction('Draft'));
 server.post('/api/jobs/:id/unpublish', requireAdmin, handleStatusAction('Draft'));
 server.post('/jobs/:id/close', requireAdmin, handleStatusAction('Closed'));
 server.post('/api/jobs/:id/close', requireAdmin, handleStatusAction('Closed'));
+server.patch('/jobs/:id/status', requireAdmin, handlePatchJobStatus);
+server.patch('/api/jobs/:id/status', requireAdmin, handlePatchJobStatus);
 server.delete('/jobs/:id', requireAdmin, handleDeleteJob);
 server.delete('/api/jobs/:id', requireAdmin, handleDeleteJob);
 

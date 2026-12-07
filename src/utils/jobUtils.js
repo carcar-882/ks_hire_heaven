@@ -1,5 +1,17 @@
 export const VALID_JOB_STATUSES = ['Draft', 'Published', 'Closed', 'Archived'];
 
+export const normalizeJobStatus = (rawStatus, fallback = 'Draft') => {
+  if (rawStatus === undefined || rawStatus === null || String(rawStatus).trim() === '') {
+    return fallback;
+  }
+  const lower = String(rawStatus).trim().toLowerCase();
+  if (lower === 'published' || lower === 'publish' || lower === 'active' || lower === 'live') return 'Published';
+  if (lower === 'draft' || lower === 'unpublished' || lower === 'unpublish') return 'Draft';
+  if (lower === 'closed' || lower === 'close') return 'Closed';
+  if (lower === 'archived' || lower === 'archive') return 'Archived';
+  return fallback;
+};
+
 export const parseSalaryRange = (salaryStr = '') => {
   if (!salaryStr || typeof salaryStr !== 'string') return { min: '', max: '' };
   const matches = salaryStr.match(/\d+(?:\.\d+)?/g);
@@ -29,7 +41,8 @@ export const normalizeStringArray = (val) => {
   return Array.from(new Set(val.map(v => (typeof v === 'string' ? v.trim() : '')).filter(Boolean)));
 };
 
-export const normalizeJobRecord = (job = {}, idx = 0) => {
+export const normalizeJobRecord = (job = {}, idx = 0, options = {}) => {
+  const defaultStatus = options.defaultStatus !== undefined ? options.defaultStatus : 'Draft';
   const rawSalary = job.salary || job.package || '';
   const parsedRange = parseSalaryRange(rawSalary);
   const salary_min = job.salary_min !== undefined && job.salary_min !== '' ? String(job.salary_min).trim() : parsedRange.min;
@@ -49,8 +62,12 @@ export const normalizeJobRecord = (job = {}, idx = 0) => {
   const parsedOpenings = Number.parseInt(job.openings, 10);
   const openings = Number.isFinite(parsedOpenings) && parsedOpenings > 0 ? parsedOpenings : 1;
 
-  const rawStatus = job.archived_at ? 'Archived' : (job.status || 'Draft');
-  const status = VALID_JOB_STATUSES.includes(rawStatus) ? rawStatus : 'Draft';
+  const hasArchivedAt = Boolean(job.archived_at && String(job.archived_at).trim() && String(job.archived_at).trim() !== 'null');
+  const candidateStatus = job.status ?? job.jobStatus ?? job.job_status;
+  let status = normalizeJobStatus(candidateStatus, defaultStatus);
+  if (hasArchivedAt && status !== 'Published' && status !== 'Draft' && status !== 'Closed') {
+    status = 'Archived';
+  }
 
   const id = job.id !== undefined && job.id !== null && String(job.id).trim() !== ''
     ? job.id
@@ -68,7 +85,7 @@ export const normalizeJobRecord = (job = {}, idx = 0) => {
     package: job.package
   });
 
-  return {
+  const normalized = {
     ...job,
     id,
     job_id,
@@ -92,6 +109,63 @@ export const normalizeJobRecord = (job = {}, idx = 0) => {
     requiredSkills: skills,
     status
   };
+
+  if (!hasArchivedAt) {
+    delete normalized.archived_at;
+  }
+
+  return normalized;
+};
+
+/**
+ * Safely merges a partial or full update payload onto an existing job record
+ * without ever resetting an existing status to Draft when status is omitted/null.
+ */
+export const mergeJobUpdate = (existing = {}, incoming = {}, idx = 0) => {
+  const sanitizedIncoming = { ...incoming };
+
+  // Never overwrite existing fields with undefined or empty-status nulls
+  Object.keys(sanitizedIncoming).forEach((key) => {
+    if (sanitizedIncoming[key] === undefined) {
+      delete sanitizedIncoming[key];
+    }
+  });
+
+  const incomingStatusRaw =
+    sanitizedIncoming.status ?? sanitizedIncoming.jobStatus ?? sanitizedIncoming.job_status;
+
+  const existingStatus = normalizeJobStatus(
+    existing.status ?? existing.jobStatus ?? existing.job_status,
+    'Draft'
+  );
+
+  // A missing/null/empty status in an update MUST preserve existing.status
+  const resolvedStatus =
+    incomingStatusRaw !== undefined &&
+    incomingStatusRaw !== null &&
+    String(incomingStatusRaw).trim() !== ''
+      ? normalizeJobStatus(incomingStatusRaw, existingStatus)
+      : existingStatus;
+
+  const merged = {
+    ...existing,
+    ...sanitizedIncoming,
+    id: existing.id !== undefined ? existing.id : sanitizedIncoming.id,
+    job_id: existing.job_id || sanitizedIncoming.job_id || existing.id,
+    status: resolvedStatus,
+    created_at: existing.created_at || sanitizedIncoming.created_at || new Date().toISOString(),
+    updated_at: new Date().toISOString()
+  };
+
+  // Clear archived_at when job is set to Published, Draft, or Closed (or archived_at explicitly null)
+  if (
+    sanitizedIncoming.archived_at === null ||
+    (resolvedStatus !== 'Archived' && !sanitizedIncoming.archived_at)
+  ) {
+    delete merged.archived_at;
+  }
+
+  return normalizeJobRecord(merged, idx, { defaultStatus: resolvedStatus });
 };
 
 export const isJobExpired = (job, now = new Date()) => {
@@ -106,7 +180,7 @@ export const isJobExpired = (job, now = new Date()) => {
 export const isJobPubliclyAvailable = (job, now = new Date()) => {
   if (!job || typeof job !== 'object') return false;
   if (job.archived_at) return false;
-  if (job.status !== 'Published') return false;
+  if (normalizeJobStatus(job.status, '') !== 'Published') return false;
   if (isJobExpired(job, now)) return false;
   return true;
 };
@@ -162,7 +236,8 @@ export const validateJobPayload = (job = {}) => {
     }
   }
 
-  if (job.status && !VALID_JOB_STATUSES.includes(job.status)) {
+  const normalizedStatus = job.status ? normalizeJobStatus(job.status, null) : null;
+  if (job.status && !normalizedStatus) {
     errors.status = `Status must be one of: ${VALID_JOB_STATUSES.join(', ')}.`;
   }
 
