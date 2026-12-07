@@ -17,8 +17,7 @@ import {
   EyeOff,
   Lock,
   ExternalLink,
-  RefreshCw,
-  AlertTriangle
+  RefreshCw
 } from 'lucide-react';
 import { formatJobSalary, validateJobPayload, normalizeJobStatus } from '../../utils/jobUtils';
 import '../styles/admin.css';
@@ -42,7 +41,7 @@ const DEFAULT_JOB = {
 };
 
 const Jobs = () => {
-  const { jobs, addJob, updateJob, setJobStatus, deleteJob, loading, refreshData, storageHealth } = useAdmin();
+  const { jobs, addJob, updateJob, setJobStatus, deleteJob, loading, refreshData } = useAdmin();
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
   const [feedback, setFeedback] = useState(null);
@@ -568,26 +567,6 @@ const Jobs = () => {
           </button>
         </div>
       </div>
-
-      {storageHealth && storageHealth.storageMode === 'vercel-tmp-json' && !storageHealth.persistentRemote && (
-        <div style={{
-          padding: '12px 16px',
-          marginBottom: '20px',
-          borderRadius: '8px',
-          backgroundColor: '#fffbeb',
-          color: '#92400e',
-          border: '1px solid #fde68a',
-          display: 'flex',
-          alignItems: 'center',
-          gap: '10px',
-          fontSize: '0.875rem'
-        }}>
-          <AlertTriangle size={18} style={{ flexShrink: 0 }} />
-          <span>
-            <strong>Serverless Temporary Storage Active:</strong> Configure Upstash/Vercel KV (<code>KV_REST_API_URL</code> &amp; <code>KV_REST_API_TOKEN</code>) or an active Supabase project in Vercel Environment Variables to persist changes across serverless cold starts and deployments.
-          </span>
-        </div>
-      )}
 
       {feedback && (
         <div style={{
