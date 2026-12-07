@@ -3,6 +3,7 @@ import { supabase, hasCustomSupabase } from '../lib/supabase';
 import { motion, AnimatePresence } from 'framer-motion';
 import { X, CheckCircle, AlertCircle, Loader2 } from 'lucide-react';
 import { careersEmail } from '../data/jobs';
+import { notifyApplicationsUpdated } from '../services/jobsSync';
 import '../styles/careers/application-modal.css';
 
 export default function ApplicationModal({ isOpen, onClose, initialRole, jobId }) {
@@ -27,10 +28,22 @@ export default function ApplicationModal({ isOpen, onClose, initialRole, jobId }
 
   useEffect(() => {
     if (isOpen) {
-      setFormData(prev => ({ ...prev, role: initialRole || '' }));
+      setFormData({
+        name: '',
+        phone: '',
+        email: '',
+        role: initialRole || '',
+        experience: '',
+        location: '',
+        currentCTC: '',
+        expectedCTC: '',
+        noticePeriod: '',
+        message: ''
+      });
       setErrors({});
       setSubmitState('idle');
       setResume(null);
+      setDbErrorMsg('');
       // Prevent body scroll
       document.body.style.overflow = 'hidden';
     } else {
@@ -205,6 +218,7 @@ export default function ApplicationModal({ isOpen, onClose, initialRole, jobId }
       setApplicationId(finalAppId);
       setApplicationNumber(finalAppNumber);
       setSubmitState('success');
+      notifyApplicationsUpdated({ action: 'create', id: finalAppId, job_id: jobId });
     } catch (err) {
       console.warn('Submission notice:', err);
       setDbErrorMsg('Network error occurred while submitting. Please try again or email kshh@kshireheaven.in.');

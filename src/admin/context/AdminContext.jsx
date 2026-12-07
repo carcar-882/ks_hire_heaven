@@ -1,7 +1,8 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { supabase, hasCustomSupabase } from '../../lib/supabase';
-import { notifyJobsUpdated, subscribeToJobsUpdates } from '../../services/jobsSync';
+import { notifyJobsUpdated, subscribeToJobsUpdates, subscribeToApplicationsUpdates } from '../../services/jobsSync';
 import { normalizeJobRecord, mergeJobUpdate, normalizeJobStatus } from '../../utils/jobUtils';
+import { normalizeApplicationRecord, normalizeApplicationStatus } from '../../utils/applicationUtils';
 
 const AdminContext = createContext();
 
@@ -163,14 +164,7 @@ export const AdminProvider = ({ children }) => {
         }
       }
 
-      const formattedApps = loadedApps.map((app) => ({
-        ...app,
-        currentCTC: app.currentctc || app.currentCTC || '',
-        expectedCTC: app.expectedctc || app.expectedCTC || '',
-        noticePeriod: app.noticeperiod || app.noticePeriod || '',
-        resumeName: app.resume_name || app.resumeName || app.resume?.name || '',
-        dateApplied: app.created_at || app.dateApplied
-      }));
+      const formattedApps = loadedApps.map((app, idx) => normalizeApplicationRecord(app, idx));
 
       // 3. Fetch recruiters, interviews, and storage health
       try {
@@ -217,25 +211,42 @@ export const AdminProvider = ({ children }) => {
   // Subscribe to real-time sync across tabs and windows
   useEffect(() => {
     if (!isAuthenticated) return;
-    const unsubscribe = subscribeToJobsUpdates(() => {
+    const unsubscribeJobs = subscribeToJobsUpdates(() => {
       fetchData();
     });
-    return unsubscribe;
+    const unsubscribeApps = subscribeToApplicationsUpdates(() => {
+      fetchData();
+    });
+    return () => {
+      unsubscribeJobs();
+      unsubscribeApps();
+    };
   }, [isAuthenticated, fetchData]);
 
+  const applicationStats = {
+    total: applications.length,
+    new: applications.filter((a) => !a.status || a.status === 'New').length,
+    underReview: applications.filter((a) => a.status === 'Under Review' || a.status === 'Pipeline').length,
+    shortlisted: applications.filter((a) => a.status === 'Shortlisted').length,
+    interviewScheduled: applications.filter((a) => a.status === 'Interview Scheduled' || a.status === 'Interview').length,
+    selected: applications.filter((a) => a.status === 'Selected' || a.status === 'Hired').length,
+    rejected: applications.filter((a) => a.status === 'Rejected').length
+  };
+
   const kpis = [
-    { label: 'Total Applications', value: applications.length.toString(), trend: '+5%', trendType: 'positive', icon: 'Users' },
-    { label: 'New Applications', value: applications.filter((a) => !a.status || a.status === 'New').length.toString(), trend: '+2%', trendType: 'positive', icon: 'FileText' },
-    { label: 'Shortlisted', value: applications.filter((a) => a.status === 'Shortlisted').length.toString(), trend: '-1%', trendType: 'neutral', icon: 'UserCheck' },
+    { label: 'Total Applications', value: applicationStats.total.toString(), trend: '+5%', trendType: 'positive', icon: 'Users' },
+    { label: 'New Applications', value: applicationStats.new.toString(), trend: '+2%', trendType: 'positive', icon: 'FileText' },
+    { label: 'Shortlisted', value: applicationStats.shortlisted.toString(), trend: '-1%', trendType: 'neutral', icon: 'UserCheck' },
     { label: 'Active Jobs', value: jobs.filter((j) => j.status === 'Published' && !j.archived_at).length.toString(), trend: '+1', trendType: 'positive', icon: 'Calendar' }
   ];
 
   const updateApplicationStatus = async (id, newStatus) => {
+    const normalizedStatus = normalizeApplicationStatus(newStatus);
     try {
       const res = await fetch(`/api/applications/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ status: newStatus })
+        body: JSON.stringify({ status: normalizedStatus })
       });
 
       if (res.status === 401) {
@@ -247,13 +258,22 @@ export const AdminProvider = ({ children }) => {
         return { success: false, error: errJson.error || 'Failed to update status.' };
       }
 
+      const updatedFromServer = await res.json().catch(() => ({}));
+      const finalStatus = updatedFromServer?.status
+        ? normalizeApplicationStatus(updatedFromServer.status)
+        : normalizedStatus;
+
       setApplications((prev) =>
-        prev.map((app) => (app.id === id ? { ...app, status: newStatus } : app))
+        prev.map((app) =>
+          String(app.id) === String(id)
+            ? { ...app, status: finalStatus, application_status: finalStatus }
+            : app
+        )
       );
 
       if (hasCustomSupabase()) {
         try {
-          await supabase.from('applications').update({ status: newStatus }).eq('id', id);
+          await supabase.from('applications').update({ status: finalStatus }).eq('id', id);
         } catch (err) {
           console.warn('Failed to update status in Supabase:', err);
         }
@@ -262,6 +282,29 @@ export const AdminProvider = ({ children }) => {
       return { success: true };
     } catch (err) {
       return { success: false, error: err?.message || 'Network error updating status.' };
+    }
+  };
+
+  const deleteApplication = async (id) => {
+    try {
+      const res = await fetch(`/api/applications/${encodeURIComponent(String(id))}`, {
+        method: 'DELETE',
+        headers: getAuthHeaders()
+      });
+
+      if (res.status === 401) {
+        logout();
+        return { success: false, error: 'Session expired. Please sign in again.' };
+      }
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        return { success: false, error: errJson.error || 'Failed to delete application.' };
+      }
+
+      setApplications((prev) => prev.filter((app) => String(app.id) !== String(id)));
+      return { success: true };
+    } catch (err) {
+      return { success: false, error: err?.message || 'Network error deleting application.' };
     }
   };
 
@@ -431,10 +474,12 @@ export const AdminProvider = ({ children }) => {
         recruiters,
         interviews,
         kpis,
+        applicationStats,
         loading,
         error,
         storageHealth,
         updateApplicationStatus,
+        deleteApplication,
         addJob,
         updateJob,
         setJobStatus,

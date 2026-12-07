@@ -365,7 +365,7 @@ body.admin-body {
 .status-new { background-color: #E3F2FD; color: #1976D2; }
 .status-under_review { background-color: #FFF3E0; color: #F57C00; }
 .status-shortlisted { background-color: #E8F5E9; color: #388E3C; }
-.status-interview { background-color: #F3E5F5; color: #7B1FA2; }
+.status-interview, .status-interview_scheduled { background-color: #F3E5F5; color: #7B1FA2; }
 .status-selected { background-color: #E8F5E9; color: #22A06B; }
 .status-rejected { background-color: #FFEBEE; color: #D32F2F; }
 .status-published { background-color: #E8F5E9; color: #1B5E20; }

@@ -1,11 +1,12 @@
 import React from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAdmin } from '../context/AdminContext';
-import { Users, FileText, UserCheck, Calendar, Eye, Download } from 'lucide-react';
+import { Users, FileText, UserCheck, Calendar, Eye, Download, Briefcase } from 'lucide-react';
+import { countApplicationsForJob, normalizeApplicationStatus } from '../../utils/applicationUtils';
 
 const Dashboard = () => {
   const navigate = useNavigate();
-  const { applications, kpis } = useAdmin();
+  const { applications, jobs, kpis, applicationStats } = useAdmin();
 
   const handleExportReport = () => {
     const headers = ['Application ID', 'Candidate Name', 'Email', 'Phone', 'Role', 'Experience', 'Location', 'Status', 'Applied Date'];
@@ -34,6 +35,8 @@ const Dashboard = () => {
     URL.revokeObjectURL(url);
   };
 
+  const activeJobs = jobs.filter(j => !j.archived_at && j.status !== 'Archived');
+
   return (
     <div className="dashboard">
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px', flexWrap: 'wrap', gap: '12px' }}>
@@ -60,10 +63,81 @@ const Dashboard = () => {
               <span className={`kpi-trend ${kpi.trendType}`}>
                 {kpi.trend}
               </span>
-              <span style={{ color: 'var(--text-muted)' }}>vs last month</span>
+              <span style={{ color: 'var(--text-muted)' }}>live database total</span>
             </div>
           </div>
         ))}
+      </div>
+
+      {/* Accurate Pipeline Status Counts */}
+      <div className="admin-card" style={{ padding: '20px 24px', marginBottom: '24px' }}>
+        <h3 className="admin-card-title" style={{ marginBottom: '16px' }}>Application Status Breakdown</h3>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '12px' }}>
+          {[
+            { label: 'Total', count: applicationStats.total },
+            { label: 'New', count: applicationStats.new },
+            { label: 'Under Review', count: applicationStats.underReview },
+            { label: 'Shortlisted', count: applicationStats.shortlisted },
+            { label: 'Interview Scheduled', count: applicationStats.interviewScheduled },
+            { label: 'Selected', count: applicationStats.selected },
+            { label: 'Rejected', count: applicationStats.rejected }
+          ].map(item => (
+            <div key={item.label} style={{ background: 'var(--bg-color)', padding: '12px 14px', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
+              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{item.label}</div>
+              <div style={{ fontSize: '1.35rem', fontWeight: 700, marginTop: '4px' }}>{item.count}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Applications Per Job */}
+      <div className="admin-card" style={{ marginBottom: '24px' }}>
+        <div className="admin-card-header">
+          <h3 className="admin-card-title">Applications by Job Posting</h3>
+          <button
+            className="btn-secondary"
+            style={{ padding: '6px 12px', fontSize: '0.75rem' }}
+            onClick={() => navigate('/admin/jobs')}
+          >
+            Manage Jobs
+          </button>
+        </div>
+        <div style={{ padding: '16px 24px', display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(240px, 1fr))', gap: '12px' }}>
+          {activeJobs.map(job => {
+            const count = countApplicationsForJob(applications, job);
+            return (
+              <button
+                key={job.id}
+                type="button"
+                onClick={() => navigate(`/admin/applications?job_id=${encodeURIComponent(job.job_id || job.id)}`)}
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  padding: '12px 14px',
+                  borderRadius: '8px',
+                  border: '1px solid var(--border-color)',
+                  background: 'var(--bg-color)',
+                  cursor: 'pointer',
+                  textAlign: 'left'
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', overflow: 'hidden' }}>
+                  <Briefcase size={15} color="var(--primary-purple)" style={{ flexShrink: 0 }} />
+                  <span style={{ fontWeight: 600, fontSize: '0.85rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {job.title}
+                  </span>
+                </div>
+                <span style={{ fontWeight: 700, fontSize: '0.8rem', color: 'var(--primary-purple)', whiteSpace: 'nowrap', marginLeft: '8px' }}>
+                  {count} {count === 1 ? 'Application' : 'Applications'}
+                </span>
+              </button>
+            );
+          })}
+          {activeJobs.length === 0 && (
+            <div style={{ color: 'var(--text-muted)', fontSize: '0.875rem' }}>No job postings available.</div>
+          )}
+        </div>
       </div>
 
       <div className="admin-card">
@@ -74,7 +148,7 @@ const Dashboard = () => {
             style={{ padding: '6px 12px', fontSize: '0.75rem' }}
             onClick={() => navigate('/admin/applications')}
           >
-            View All
+            View All ({applications.length})
           </button>
         </div>
         <div className="admin-table-wrapper">
@@ -91,7 +165,7 @@ const Dashboard = () => {
             </thead>
             <tbody>
               {applications.slice(0, 5).map(app => {
-                const statusText = app.status || 'New';
+                const statusText = normalizeApplicationStatus(app.status || app.application_status);
                 return (
                   <tr key={app.id}>
                     <td>
@@ -102,7 +176,7 @@ const Dashboard = () => {
                     <td>{app.role}</td>
                     <td>{app.dateApplied ? new Date(app.dateApplied).toLocaleDateString() : 'N/A'}</td>
                     <td>
-                      <span className={`status-badge status-${statusText.toLowerCase().replace(' ', '_')}`}>
+                      <span className={`status-badge status-${statusText.toLowerCase().replace(/\s+/g, '_')}`}>
                         {statusText}
                       </span>
                     </td>

@@ -12,6 +12,12 @@ import {
   isJobExpired,
   matchesExperienceFilter
 } from '../src/utils/jobUtils.js';
+import {
+  APPLICATION_STATUSES,
+  normalizeApplicationStatus,
+  normalizeApplicationRecord,
+  doesApplicationMatchJob
+} from '../src/utils/applicationUtils.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -149,7 +155,9 @@ const readSeedFromDisk = () => {
 
 const ensureStoreShape = (data = {}) => ({
   jobs: Array.isArray(data.jobs) ? data.jobs.map((j, i) => normalizeJobRecord(j, i)) : [],
-  applications: Array.isArray(data.applications) ? data.applications : [],
+  applications: Array.isArray(data.applications)
+    ? data.applications.map((a, i) => normalizeApplicationRecord(a, i))
+    : [],
   recruiters: Array.isArray(data.recruiters) ? data.recruiters : [],
   interviews: Array.isArray(data.interviews) ? data.interviews : [],
   websiteSettings:
@@ -277,6 +285,36 @@ const syncJobToSupabase = async (action, jobData, matchId) => {
     }
   } catch (err) {
     console.warn('Supabase sync notice:', err?.message);
+  }
+};
+
+const syncApplicationToSupabase = async (action, appData, matchId) => {
+  if (!hasRemoteSupabase) return;
+  try {
+    const base = `${SUPA_URL.replace(/\/$/, '')}/rest/v1/applications`;
+    const headers = {
+      apikey: SUPA_KEY,
+      Authorization: `Bearer ${SUPA_KEY}`,
+      'Content-Type': 'application/json',
+      Prefer: 'return=representation'
+    };
+    if (action === 'create') {
+      const { resume_data: _omitted, ...cleanData } = appData;
+      await fetch(base, { method: 'POST', headers, body: JSON.stringify(cleanData) });
+    } else if (action === 'update') {
+      await fetch(`${base}?id=eq.${encodeURIComponent(String(matchId))}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify(appData)
+      });
+    } else if (action === 'delete') {
+      await fetch(`${base}?id=eq.${encodeURIComponent(String(matchId))}`, {
+        method: 'DELETE',
+        headers
+      });
+    }
+  } catch (err) {
+    console.warn('Supabase application sync notice:', err?.message);
   }
 };
 
@@ -727,17 +765,53 @@ server.delete('/jobs/:id', requireAdmin, handleDeleteJob);
 server.delete('/api/jobs/:id', requireAdmin, handleDeleteJob);
 
 // ---------- Applications Routes ----------
-const VALID_APP_STATUSES = ['New', 'Pipeline', 'Shortlisted', 'Interview', 'Selected', 'Rejected', 'Hired'];
+const VALID_APP_STATUSES = [
+  ...APPLICATION_STATUSES,
+  'Pipeline',
+  'Interview',
+  'Hired'
+];
 
 const handleGetApplications = async (req, res) => {
   try {
     const store = await readStore();
-    const sorted = [...store.applications].sort((a, b) => {
-      const ta = new Date(a.created_at || a.dateApplied || 0).getTime();
-      const tb = new Date(b.created_at || b.dateApplied || 0).getTime();
-      return tb - ta;
+    let list = store.applications.map((a, idx) => normalizeApplicationRecord(a, idx));
+
+    const jobFilter = req.params.jobId || req.query.job_id || req.query.job;
+    if (jobFilter) {
+      list = list.filter((app) => doesApplicationMatchJob(app, jobFilter, store.jobs));
+    }
+
+    if (req.query.status && req.query.status !== 'All') {
+      const targetStatus = normalizeApplicationStatus(req.query.status);
+      list = list.filter((app) => app.status === targetStatus);
+    }
+
+    if (req.query.date) {
+      const targetDate = String(req.query.date).trim();
+      list = list.filter((app) => String(app.dateApplied || '').slice(0, 10) === targetDate);
+    }
+
+    const q = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    if (q) {
+      list = list.filter(
+        (app) =>
+          (app.name || '').toLowerCase().includes(q) ||
+          (app.email || '').toLowerCase().includes(q) ||
+          (app.phone || '').toLowerCase().includes(q) ||
+          (app.role || '').toLowerCase().includes(q) ||
+          (app.application_number || '').toLowerCase().includes(q)
+      );
+    }
+
+    const sortDir = req.query.sort === 'oldest' ? 1 : -1;
+    list.sort((a, b) => {
+      const ta = new Date(a.applied_at || a.created_at || a.dateApplied || 0).getTime();
+      const tb = new Date(b.applied_at || b.created_at || b.dateApplied || 0).getTime();
+      return (ta - tb) * sortDir;
     });
-    res.json(sorted);
+
+    res.json(list);
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch applications.' });
   }
@@ -746,11 +820,19 @@ const handleGetApplications = async (req, res) => {
 const handleCreateApplication = async (req, res) => {
   try {
     const body = req.body || {};
-    const name = typeof body.name === 'string' ? body.name.trim() : '';
-    const email = typeof body.email === 'string' ? body.email.trim() : '';
-    const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
-    const role = typeof body.role === 'string' ? body.role.trim() : '';
-    const experience = typeof body.experience === 'string' ? body.experience.trim() : '';
+    const name = typeof (body.name || body.applicant_name) === 'string'
+      ? (body.name || body.applicant_name).trim()
+      : '';
+    const email = typeof (body.email || body.applicant_email) === 'string'
+      ? (body.email || body.applicant_email).trim()
+      : '';
+    const phone = typeof (body.phone || body.applicant_phone) === 'string'
+      ? (body.phone || body.applicant_phone).trim()
+      : '';
+    const role = typeof (body.role || body.job_title) === 'string'
+      ? (body.role || body.job_title).trim()
+      : '';
+    const experience = typeof body.experience === 'string' ? body.experience.trim() : String(body.experience || '').trim();
     const location = typeof body.location === 'string' ? body.location.trim() : '';
     const noticeperiod = String(body.noticeperiod || body.noticePeriod || '').trim();
 
@@ -779,7 +861,6 @@ const handleCreateApplication = async (req, res) => {
       }
     }
 
-    // Validate resume data size if attached inline (<= 3.5 MB base64)
     let resumeData = null;
     if (typeof body.resume_data === 'string' && body.resume_data.startsWith('data:')) {
       if (body.resume_data.length > 4_800_000) {
@@ -793,40 +874,57 @@ const handleCreateApplication = async (req, res) => {
       .filter((n) => Number.isFinite(n));
     const nextId = numericIds.length > 0 ? Math.max(...numericIds) + 1 : 1;
     const nowIso = new Date().toISOString();
-    const appNumber = body.application_number || `KSHH-${Math.floor(100000 + Math.random() * 900000)}`;
 
-    const newApp = {
-      id: nextId,
-      name,
-      phone,
-      email,
-      role: matchedJob ? matchedJob.title : role,
-      job_id: matchedJob ? matchedJob.job_id : (body.job_id || null),
-      experience,
-      location,
-      currentctc: body.currentctc || body.currentCTC || '',
-      expectedctc: body.expectedctc || body.expectedCTC || '',
-      noticeperiod,
-      message: typeof body.message === 'string' ? body.message.trim() : '',
-      status: 'New',
-      application_number: appNumber,
-      resume_name: body.resume_name || body.resumeName || null,
-      resumeName: body.resume_name || body.resumeName || null,
-      resume_url: body.resume_url || null,
-      resume_data: resumeData,
-      created_at: nowIso,
-      dateApplied: nowIso
-    };
+    const existingAppNums = new Set(store.applications.map((a) => a.application_number));
+    let appNumber = body.application_number || `KSHH-${Math.floor(100000 + Math.random() * 900000)}`;
+    while (existingAppNums.has(appNumber)) {
+      appNumber = `KSHH-${Math.floor(100000 + Math.random() * 900000)}`;
+    }
 
+    const newApp = normalizeApplicationRecord(
+      {
+        id: nextId,
+        application_id: appNumber,
+        application_number: appNumber,
+        name,
+        applicant_name: name,
+        phone,
+        applicant_phone: phone,
+        email,
+        applicant_email: email,
+        role: matchedJob ? matchedJob.title : role,
+        job_id: matchedJob ? matchedJob.job_id : (body.job_id || null),
+        experience,
+        location,
+        currentctc: body.currentctc || body.currentCTC || '',
+        expectedctc: body.expectedctc || body.expectedCTC || '',
+        noticeperiod,
+        message: typeof (body.message || body.cover_letter) === 'string' ? (body.message || body.cover_letter).trim() : '',
+        status: 'New',
+        resume_name: body.resume_name || body.resumeName || null,
+        resumeName: body.resume_name || body.resumeName || null,
+        resume_url: body.resume_url || null,
+        resume_data: resumeData,
+        applied_at: nowIso,
+        created_at: nowIso,
+        dateApplied: nowIso
+      },
+      store.applications.length
+    );
+
+    // Independent INSERT: never overwrite existing application records
     store.applications.unshift(newApp);
     await writeStore(store);
+    await syncApplicationToSupabase('create', newApp);
 
     res.status(201).json({
       id: newApp.id,
+      application_id: newApp.application_id,
       application_number: newApp.application_number,
       role: newApp.role,
       job_id: newApp.job_id,
       status: newApp.status,
+      applied_at: newApp.applied_at,
       created_at: newApp.created_at
     });
   } catch (err) {
@@ -838,27 +936,62 @@ const handleUpdateApplication = async (req, res) => {
   try {
     const store = await readStore();
     const targetId = String(req.params.id);
-    const idx = store.applications.findIndex((a) => String(a.id) === targetId);
+    const idx = store.applications.findIndex(
+      (a) => String(a.id) === targetId || String(a.application_id) === targetId
+    );
     if (idx === -1) {
       return res.status(404).json({ error: 'Application not found.' });
     }
 
-    const nextStatus = req.body?.status;
-    if (nextStatus && !VALID_APP_STATUSES.includes(nextStatus)) {
+    const nextStatusRaw = req.body?.status ?? req.body?.application_status;
+    if (nextStatusRaw && !VALID_APP_STATUSES.includes(nextStatusRaw)) {
       return res.status(400).json({ error: 'Invalid application status.' });
     }
 
-    store.applications[idx] = {
-      ...store.applications[idx],
-      ...req.body,
-      id: store.applications[idx].id,
-      updated_at: new Date().toISOString()
-    };
+    const normalizedNextStatus = nextStatusRaw
+      ? normalizeApplicationStatus(nextStatusRaw)
+      : store.applications[idx].status;
 
+    const updatedApp = normalizeApplicationRecord(
+      {
+        ...store.applications[idx],
+        ...req.body,
+        id: store.applications[idx].id,
+        status: normalizedNextStatus,
+        application_status: normalizedNextStatus,
+        updated_at: new Date().toISOString()
+      },
+      idx
+    );
+
+    store.applications[idx] = updatedApp;
     await writeStore(store);
-    res.json(store.applications[idx]);
+    await syncApplicationToSupabase('update', { status: updatedApp.status }, updatedApp.id);
+    res.json(updatedApp);
   } catch (err) {
     res.status(500).json({ error: 'Failed to update application.' });
+  }
+};
+
+const handleDeleteApplication = async (req, res) => {
+  try {
+    const store = await readStore();
+    const targetId = String(req.params.id);
+    const idx = store.applications.findIndex(
+      (a) => String(a.id) === targetId || String(a.application_id) === targetId
+    );
+    if (idx === -1) {
+      return res.status(404).json({ error: 'Application not found.' });
+    }
+
+    const removed = store.applications[idx];
+    store.applications.splice(idx, 1);
+    await writeStore(store);
+    await syncApplicationToSupabase('delete', null, removed.id);
+
+    res.json({ deleted: true, id: removed.id });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to delete application: ' + (err?.message || err) });
   }
 };
 
@@ -866,7 +999,9 @@ const handleDownloadApplicationResume = async (req, res) => {
   try {
     const store = await readStore();
     const targetId = String(req.params.id);
-    const app = store.applications.find((a) => String(a.id) === targetId);
+    const app = store.applications.find(
+      (a) => String(a.id) === targetId || String(a.application_id) === targetId
+    );
     if (!app) {
       return res.status(404).json({ error: 'Application not found.' });
     }
@@ -892,12 +1027,16 @@ const handleDownloadApplicationResume = async (req, res) => {
 
 server.get('/applications', requireAdmin, handleGetApplications);
 server.get('/api/applications', requireAdmin, handleGetApplications);
+server.get('/jobs/:jobId/applications', requireAdmin, handleGetApplications);
+server.get('/api/jobs/:jobId/applications', requireAdmin, handleGetApplications);
 server.post('/applications', handleCreateApplication);
 server.post('/api/applications', handleCreateApplication);
 server.patch('/applications/:id', requireAdmin, handleUpdateApplication);
 server.patch('/api/applications/:id', requireAdmin, handleUpdateApplication);
 server.put('/applications/:id', requireAdmin, handleUpdateApplication);
 server.put('/api/applications/:id', requireAdmin, handleUpdateApplication);
+server.delete('/applications/:id', requireAdmin, handleDeleteApplication);
+server.delete('/api/applications/:id', requireAdmin, handleDeleteApplication);
 server.get('/applications/:id/resume', requireAdmin, handleDownloadApplicationResume);
 server.get('/api/applications/:id/resume', requireAdmin, handleDownloadApplicationResume);
 

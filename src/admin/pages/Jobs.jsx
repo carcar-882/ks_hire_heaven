@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useAdmin } from '../context/AdminContext';
 import {
   Search,
@@ -20,6 +21,7 @@ import {
   RefreshCw
 } from 'lucide-react';
 import { formatJobSalary, validateJobPayload, normalizeJobStatus } from '../../utils/jobUtils';
+import { countApplicationsForJob } from '../../utils/applicationUtils';
 import '../styles/admin.css';
 
 const DEFAULT_JOB = {
@@ -41,7 +43,8 @@ const DEFAULT_JOB = {
 };
 
 const Jobs = () => {
-  const { jobs, addJob, updateJob, setJobStatus, deleteJob, loading, refreshData } = useAdmin();
+  const navigate = useNavigate();
+  const { jobs, applications, addJob, updateJob, setJobStatus, deleteJob, loading, refreshData } = useAdmin();
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
   const [feedback, setFeedback] = useState(null);
@@ -643,6 +646,7 @@ const Jobs = () => {
                 <th>Location</th>
                 <th>Package</th>
                 <th>Openings</th>
+                <th>Applicants</th>
                 <th>Status</th>
                 <th>Actions</th>
               </tr>
@@ -650,11 +654,13 @@ const Jobs = () => {
             <tbody>
               {loading && jobs.length === 0 ? (
                 <tr>
-                  <td colSpan="6" style={{ textAlign: 'center', padding: '48px', color: 'var(--text-muted)' }}>
+                  <td colSpan="7" style={{ textAlign: 'center', padding: '48px', color: 'var(--text-muted)' }}>
                     Loading jobs from database...
                   </td>
                 </tr>
-              ) : filteredJobs.map((job) => (
+              ) : filteredJobs.map((job) => {
+                const appCount = countApplicationsForJob(applications, job);
+                return (
                 <tr key={job.id}>
                   <td>
                     <div className="candidate-name" style={{ fontWeight: 600 }}>{job.title}</div>
@@ -665,6 +671,17 @@ const Jobs = () => {
                   <td>{job.location}</td>
                   <td>{formatJobSalary(job)}</td>
                   <td>{job.openings || 1}</td>
+                  <td>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ padding: '4px 10px', fontSize: '12px' }}
+                      onClick={() => navigate(`/admin/applications?job_id=${encodeURIComponent(job.job_id || job.id)}`)}
+                      title="View Applicants for this Job"
+                    >
+                      {appCount} {appCount === 1 ? 'Applicant' : 'Applicants'}
+                    </button>
+                  </td>
                   <td>
                     <span className={`status-badge status-${job.status?.toLowerCase().replace(' ', '_') || 'draft'}`}>
                       {job.status || 'Draft'}
@@ -728,10 +745,11 @@ const Jobs = () => {
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
               {!loading && filteredJobs.length === 0 && (
                 <tr>
-                  <td colSpan="6" style={{ textAlign: 'center', padding: '48px', color: 'var(--text-muted)' }}>
+                  <td colSpan="7" style={{ textAlign: 'center', padding: '48px', color: 'var(--text-muted)' }}>
                     No jobs found. Click "Create Job" to get started.
                   </td>
                 </tr>

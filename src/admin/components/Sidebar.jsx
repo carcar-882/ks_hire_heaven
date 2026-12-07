@@ -38,7 +38,7 @@ const Sidebar = () => {
           <NavLink to="/admin/applications" className={({isActive}) => `admin-nav-link ${isActive ? 'active' : ''}`}>
             <div style={{display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%'}}>
               <div style={{display: 'flex', alignItems: 'center', gap: '12px'}}><Users size={20} /> Applications</div>
-              <span className="sidebar-count">{applications.filter(a => !a.status || a.status === 'New' || a.status === 'Pipeline').length}</span>
+              <span className="sidebar-count">{applications.length}</span>
             </div>
           </NavLink>
           <NavLink to="/admin/shortlisted" className={({isActive}) => `admin-nav-link ${isActive ? 'active' : ''}`}>
@@ -63,13 +63,13 @@ const Sidebar = () => {
           <NavLink to="/admin/interviews" className={({isActive}) => `admin-nav-link ${isActive ? 'active' : ''}`}>
             <div style={{display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%'}}>
               <div style={{display: 'flex', alignItems: 'center', gap: '12px'}}><CalendarDays size={20} /> Interviews</div>
-              <span className="sidebar-count">{applications.filter(a => a.status === 'Interview').length}</span>
+              <span className="sidebar-count">{applications.filter(a => a.status === 'Interview Scheduled' || a.status === 'Interview').length}</span>
             </div>
           </NavLink>
           <NavLink to="/admin/selected" className={({isActive}) => `admin-nav-link ${isActive ? 'active' : ''}`}>
             <div style={{display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%'}}>
               <div style={{display: 'flex', alignItems: 'center', gap: '12px'}}><CheckCircle size={20} /> Selected</div>
-              <span className="sidebar-count">{applications.filter(a => a.status === 'Selected').length}</span>
+              <span className="sidebar-count">{applications.filter(a => a.status === 'Selected' || a.status === 'Hired').length}</span>
             </div>
           </NavLink>
           <NavLink to="/admin/recruiters" className={({isActive}) => `admin-nav-link ${isActive ? 'active' : ''}`}>

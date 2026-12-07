@@ -3,13 +3,13 @@ import { useAdmin } from '../context/AdminContext';
 import { BarChart2, PieChart, TrendingUp, CheckCircle, Clock } from 'lucide-react';
 
 const Analytics = () => {
-  const { applications, jobs } = useAdmin();
+  const { jobs, applicationStats } = useAdmin();
 
   const publishedJobs = jobs.filter(j => j.status === 'Published' && !j.archived_at).length;
-  const totalApps = applications.length;
-  const shortlistedCount = applications.filter(a => a.status === 'Shortlisted').length;
-  const interviewCount = applications.filter(a => a.status === 'Interview').length;
-  const hiredApps = applications.filter(a => a.status === 'Selected' || a.status === 'Hired').length;
+  const totalApps = applicationStats.total;
+  const shortlistedCount = applicationStats.shortlisted;
+  const interviewCount = applicationStats.interviewScheduled;
+  const hiredApps = applicationStats.selected;
   const conversionRate = totalApps > 0 ? ((hiredApps / totalApps) * 100).toFixed(1) : '0.0';
 
   const maxBar = Math.max(totalApps, shortlistedCount, interviewCount, hiredApps, 1);
