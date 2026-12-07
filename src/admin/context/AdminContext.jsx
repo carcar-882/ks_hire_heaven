@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { supabase, hasCustomSupabase } from '../../lib/supabase';
 import { notifyJobsUpdated, subscribeToJobsUpdates } from '../../services/jobsSync';
-import { normalizeJobRecord } from '../../utils/jobUtils';
+import { normalizeJobRecord, mergeJobUpdate, normalizeJobStatus } from '../../utils/jobUtils';
 
 const AdminContext = createContext();
 
@@ -44,6 +44,7 @@ export const AdminProvider = ({ children }) => {
   const [interviews, setInterviews] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [storageHealth, setStorageHealth] = useState(null);
 
   const getAuthHeaders = useCallback(
     (extra = {}) => {
@@ -171,11 +172,12 @@ export const AdminProvider = ({ children }) => {
         dateApplied: app.created_at || app.dateApplied
       }));
 
-      // 3. Fetch recruiters and interviews
+      // 3. Fetch recruiters, interviews, and storage health
       try {
-        const [recsRes, intRes] = await Promise.all([
+        const [recsRes, intRes, healthRes] = await Promise.all([
           fetch(`/api/recruiters?t=${Date.now()}`, { headers: getAuthHeaders() }).catch(() => null),
-          fetch(`/api/interviews?t=${Date.now()}`, { headers: getAuthHeaders() }).catch(() => null)
+          fetch(`/api/interviews?t=${Date.now()}`, { headers: getAuthHeaders() }).catch(() => null),
+          fetch(`/api/health?t=${Date.now()}`).catch(() => null)
         ]);
         if (recsRes && recsRes.ok) {
           const recs = await recsRes.json();
@@ -184,6 +186,10 @@ export const AdminProvider = ({ children }) => {
         if (intRes && intRes.ok) {
           const ints = await intRes.json();
           if (Array.isArray(ints)) setInterviews(ints);
+        }
+        if (healthRes && healthRes.ok) {
+          const health = await healthRes.json();
+          setStorageHealth(health);
         }
       } catch (e) {}
 
@@ -260,16 +266,22 @@ export const AdminProvider = ({ children }) => {
   };
 
   const addJob = async (job) => {
-    const payload = normalizeJobRecord({
-      ...job,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    });
+    const requestedStatus = normalizeJobStatus(job.status, 'Draft');
+    const payload = normalizeJobRecord(
+      {
+        ...job,
+        status: requestedStatus,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString()
+      },
+      0,
+      { defaultStatus: requestedStatus }
+    );
 
     try {
       const res = await fetch('/api/jobs', {
         method: 'POST',
-        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        headers: getAuthHeaders({ 'Content-Type': 'application/json', 'Cache-Control': 'no-cache, no-store' }),
         body: JSON.stringify(payload)
       });
 
@@ -283,7 +295,7 @@ export const AdminProvider = ({ children }) => {
         return { success: false, error: data.error || `Failed to save job (status ${res.status})` };
       }
 
-      const savedJob = normalizeJobRecord(data);
+      const savedJob = normalizeJobRecord(data, 0, { defaultStatus: requestedStatus });
 
       setJobs((prev) => [
         savedJob,
@@ -298,17 +310,16 @@ export const AdminProvider = ({ children }) => {
   };
 
   const updateJob = async (id, updatedJob) => {
-    const jobPayload = normalizeJobRecord({
-      ...updatedJob,
-      id,
-      updated_at: new Date().toISOString()
-    });
+    const existing = jobs.find((j) => String(j.id) === String(id) || String(j.job_id) === String(id));
+    const jobPayload = existing
+      ? mergeJobUpdate(existing, updatedJob)
+      : { ...updatedJob, id, updated_at: new Date().toISOString() };
 
     try {
       const targetId = encodeURIComponent(String(id));
       const res = await fetch(`/api/jobs/${targetId}`, {
-        method: 'PUT',
-        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        method: 'PATCH',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json', 'Cache-Control': 'no-cache, no-store' }),
         body: JSON.stringify(jobPayload)
       });
 
@@ -322,7 +333,7 @@ export const AdminProvider = ({ children }) => {
         return { success: false, error: data.error || `Failed to update job (status ${res.status})` };
       }
 
-      const savedJob = normalizeJobRecord(data);
+      const savedJob = normalizeJobRecord(data, 0, { defaultStatus: data.status || existing?.status || 'Draft' });
 
       setJobs((prev) =>
         prev.map((job) =>
@@ -338,11 +349,45 @@ export const AdminProvider = ({ children }) => {
   };
 
   const setJobStatus = async (job, nextStatus) => {
-    const cleanJob = { ...job };
-    if (nextStatus !== 'Archived') {
-      cleanJob.archived_at = null;
+    const targetStatus = normalizeJobStatus(nextStatus, null);
+    if (!targetStatus) {
+      return { success: false, error: 'Invalid target status.' };
     }
-    return updateJob(job.id, { ...cleanJob, status: nextStatus });
+
+    try {
+      const targetId = encodeURIComponent(String(job.id));
+      const res = await fetch(`/api/jobs/${targetId}/status`, {
+        method: 'PATCH',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json', 'Cache-Control': 'no-cache, no-store' }),
+        body: JSON.stringify({ status: targetStatus })
+      });
+
+      if (res.status === 401) {
+        logout();
+        return { success: false, error: 'Session expired. Please sign in again.' };
+      }
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { success: false, error: data.error || `Failed to update job status (status ${res.status})` };
+      }
+
+      const savedJob = normalizeJobRecord(data, 0, { defaultStatus: targetStatus });
+      if (savedJob.status !== targetStatus) {
+        return { success: false, error: `Status verification failed: expected ${targetStatus}, got ${savedJob.status}` };
+      }
+
+      setJobs((prev) =>
+        prev.map((item) =>
+          String(item.id) === String(job.id) || String(item.job_id) === String(job.job_id) ? savedJob : item
+        )
+      );
+
+      notifyJobsUpdated({ action: 'status', id: savedJob.id, status: savedJob.status });
+      return { success: true, data: savedJob };
+    } catch (err) {
+      return { success: false, error: err?.message || 'Network error changing job status.' };
+    }
   };
 
   const deleteJob = async (id) => {
@@ -388,6 +433,7 @@ export const AdminProvider = ({ children }) => {
         kpis,
         loading,
         error,
+        storageHealth,
         updateApplicationStatus,
         addJob,
         updateJob,
