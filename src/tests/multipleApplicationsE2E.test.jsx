@@ -1,8 +1,6 @@
 import React from 'react';
-import fs from 'fs';
-import path from 'path';
 import http from 'http';
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import '@testing-library/jest-dom';
@@ -11,17 +9,14 @@ import { AdminProvider } from '../admin/context/AdminContext';
 import JobApplications from '../admin/pages/JobApplications';
 import Dashboard from '../admin/pages/Dashboard';
 
-const DB_PATH = path.resolve(process.cwd(), 'db.json');
-
 let server;
 let baseUrl;
-let originalDbSnapshot;
 let adminToken;
 const realFetch = globalThis.fetch;
+const createdJobIds = [];
+const createdAppIds = [];
 
 beforeAll(async () => {
-  originalDbSnapshot = fs.readFileSync(DB_PATH, 'utf8');
-
   global.IntersectionObserver = class {
     constructor() {}
     observe() { return null; }
@@ -57,13 +52,31 @@ beforeAll(async () => {
   adminToken = loginData.token;
 });
 
+afterEach(() => {
+  cleanup();
+});
+
 afterAll(async () => {
+  for (const appId of createdAppIds) {
+    try {
+      await fetch(`/api/applications/${encodeURIComponent(appId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` }
+      });
+    } catch {}
+  }
+  for (const jobId of createdJobIds) {
+    try {
+      await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` }
+      });
+    } catch {}
+  }
+
   globalThis.fetch = realFetch;
   if (server) {
     await new Promise((resolve) => server.close(resolve));
-  }
-  if (originalDbSnapshot !== undefined) {
-    fs.writeFileSync(DB_PATH, originalDbSnapshot, 'utf8');
   }
 });
 
@@ -79,7 +92,7 @@ const renderAdminApplications = (initialRoute = '/admin/applications') =>
     </MemoryRouter>
   );
 
-describe('Multi-Candidate Job Applications End-to-End Suite (Tests 1-10)', () => {
+describe('Multi-Candidate Job Applications End-to-End Suite against Supabase (Tests 1-10)', () => {
   let job1Slug;
   let job1Id;
   let job2Slug;
@@ -106,17 +119,19 @@ describe('Multi-Candidate Job Applications End-to-End Suite (Tests 1-10)', () =>
       })
     });
     expect(res.status).toBe(201);
-    return res.json();
+    const saved = await res.json();
+    createdAppIds.push(saved.id);
+    return saved;
   };
 
-  it('TEST 1 & Existing Preservation: Preserves initial records and creates Azure Architect job', async () => {
+  it('TEST 1 & Existing Preservation: Preserves existing Supabase applications and creates Azure Architect test job', async () => {
     const existingRes = await fetch('/api/applications', {
       headers: { Authorization: `Bearer ${adminToken}` }
     });
     expect(existingRes.status).toBe(200);
     const existingApps = await existingRes.json();
     initialAppsCount = existingApps.length;
-    expect(initialAppsCount).toBeGreaterThanOrEqual(1);
+    expect(initialAppsCount).toBeGreaterThanOrEqual(2); // Existing KSHH0005 & KSHH0006
 
     const createJobRes = await fetch('/api/jobs', {
       method: 'POST',
@@ -135,7 +150,6 @@ describe('Multi-Candidate Job Applications End-to-End Suite (Tests 1-10)', () =>
         salary_max: '20',
         experience: '8–10 Years',
         employment_type: 'Full Time',
-        openings: 5,
         status: 'Published'
       })
     });
@@ -143,15 +157,16 @@ describe('Multi-Candidate Job Applications End-to-End Suite (Tests 1-10)', () =>
     const job1 = await createJobRes.json();
     job1Id = job1.id;
     job1Slug = job1.job_id;
+    createdJobIds.push(job1Id);
   });
 
-  it('TEST 2, 3, 4 & 5: 10 candidates apply to the same job -> all 10 stored independently & survive refresh', async () => {
+  it('TEST 2, 3, 4 & 5: 5+5 candidates apply to the same job -> all 10 stored in Supabase & survive refresh', async () => {
     localStorage.setItem('hireheaven_admin_auth', 'true');
     localStorage.setItem('hireheaven_admin_token', adminToken);
 
-    // First 5 candidates
     for (let i = 1; i <= 5; i++) {
-      await submitCandidate(job1Slug, 'Azure Architect Test Role', i);
+      const saved = await submitCandidate(job1Slug, 'Azure Architect Test Role', i);
+      expect(saved.resume_url).toContain('gzspuubdjcllvejfqcmz.supabase.co/storage/v1/object/public/resumes/');
     }
 
     renderAdminApplications();
@@ -162,26 +177,27 @@ describe('Multi-Candidate Job Applications End-to-End Suite (Tests 1-10)', () =>
     });
     cleanup();
 
-    // Refresh + submit 5 more (total 10 for the same job)
     for (let i = 6; i <= 10; i++) {
       await submitCandidate(job1Slug, 'Azure Architect Test Role', i);
     }
 
-    renderAdminApplications();
-    await waitFor(() => {
-      for (let i = 1; i <= 10; i++) {
-        expect(screen.getByText(`Candidate Azure ${i}`)).toBeInTheDocument();
-      }
-    });
-    cleanup();
+    // Multiple consecutive refreshes keep all 10 visible
+    for (let r = 0; r < 3; r++) {
+      renderAdminApplications();
+      await waitFor(() => {
+        for (let i = 1; i <= 10; i++) {
+          expect(screen.getByText(`Candidate Azure ${i}`)).toBeInTheDocument();
+        }
+      });
+      cleanup();
+    }
 
-    // Verify API returns all 10 + existing records
     const allRes = await fetch('/api/applications', {
       headers: { Authorization: `Bearer ${adminToken}` }
     });
     const allApps = await allRes.json();
     expect(allApps.length).toBe(initialAppsCount + 10);
-  });
+  }, 30000);
 
   it('TEST 6: Second job receives 3 applications -> associated properly with respective jobs & Dashboard counts', async () => {
     const createJob2Res = await fetch('/api/jobs', {
@@ -201,12 +217,12 @@ describe('Multi-Candidate Job Applications End-to-End Suite (Tests 1-10)', () =>
         salary_max: '15',
         experience: '3–5 Years',
         employment_type: 'Full Time',
-        openings: 3,
         status: 'Published'
       })
     });
     const job2 = await createJob2Res.json();
     job2Slug = job2.job_id;
+    createdJobIds.push(job2.id);
 
     for (let i = 1; i <= 3; i++) {
       await submitCandidate(job2Slug, 'DevOps Platform Engineer Test', i);
@@ -222,7 +238,6 @@ describe('Multi-Candidate Job Applications End-to-End Suite (Tests 1-10)', () =>
     }).then((r) => r.json());
     expect(job2Apps.length).toBe(3);
 
-    // Verify Dashboard shows exact per-job counts
     renderAdminApplications('/admin/dashboard');
     await waitFor(() => {
       expect(screen.getByText('10 Applications')).toBeInTheDocument();
@@ -231,7 +246,7 @@ describe('Multi-Candidate Job Applications End-to-End Suite (Tests 1-10)', () =>
     cleanup();
   });
 
-  it('TEST 7: Updating one applicant status changes only that applicant and does not modify job status', async () => {
+  it('TEST 7: Updating one applicant status updates only that record in Supabase and does not modify job status', async () => {
     renderAdminApplications();
     await waitFor(() => {
       expect(screen.getByText('Candidate Azure 1')).toBeInTheDocument();
@@ -244,7 +259,6 @@ describe('Multi-Candidate Job Applications End-to-End Suite (Tests 1-10)', () =>
       expect(screen.getByText(/Candidate status updated to "Interview Scheduled"/i)).toBeInTheDocument();
     });
 
-    // Verify Candidate Azure 2 remains New and job1 remains Published
     const select2 = screen.getByLabelText('Status for Candidate Azure 2');
     expect(select2.value).toBe('New');
 
@@ -255,22 +269,20 @@ describe('Multi-Candidate Job Applications End-to-End Suite (Tests 1-10)', () =>
     cleanup();
   });
 
-  it('TEST 8 & TEST 9: Search by email/name, filter by job & status, view full applicant details & resume', async () => {
+  it('TEST 8 & TEST 9: Search by email/name, view full applicant details & Supabase resume link', async () => {
     renderAdminApplications();
     await waitFor(() => {
       expect(screen.getByText('Candidate Azure 7')).toBeInTheDocument();
     });
 
-    // Search by email
     const searchInput = screen.getByLabelText('Search applications');
     fireEvent.change(searchInput, { target: { value: `candidate.${job1Slug}.7@example.com` } });
     expect(screen.getByText('Candidate Azure 7')).toBeInTheDocument();
     expect(screen.queryByText('Candidate Azure 8')).not.toBeInTheDocument();
 
-    // Open Applicant Details
     const viewButtons = screen.getAllByTitle('View Complete Details');
     fireEvent.click(viewButtons[0]);
-    expect(screen.getByText(`Cover letter for Azure Architect Test Role from Candidate 7`)).toBeInTheDocument();
+    expect(screen.getByText('Cover letter for Azure Architect Test Role from Candidate 7')).toBeInTheDocument();
     expect(screen.getByText(`resume_${job1Slug}_7.pdf`)).toBeInTheDocument();
     cleanup();
   });
@@ -294,7 +306,6 @@ describe('Multi-Candidate Job Applications End-to-End Suite (Tests 1-10)', () =>
       expect(screen.getByText('Candidate Azure 10')).toBeInTheDocument();
     });
 
-    // Delete Candidate Azure 10 via API/UI and verify remaining 12 new + existing remain
     const beforeApps = await fetch('/api/applications', {
       headers: { Authorization: `Bearer ${adminToken}` }
     }).then((r) => r.json());
@@ -306,6 +317,10 @@ describe('Multi-Candidate Job Applications End-to-End Suite (Tests 1-10)', () =>
       headers: { Authorization: `Bearer ${adminToken}` }
     });
     expect(delRes.status).toBe(200);
+
+    // Remove deleted id from cleanup list
+    const idx = createdAppIds.indexOf(targetApp.id);
+    if (idx !== -1) createdAppIds.splice(idx, 1);
 
     const afterApps = await fetch('/api/applications', {
       headers: { Authorization: `Bearer ${adminToken}` }

@@ -167,8 +167,6 @@ export default function ApplicationModal({ isOpen, onClose, initialRole, jobId }
         } catch {}
       }
 
-      const generatedAppNumber = 'KSHH-' + Math.floor(100000 + Math.random() * 900000);
-
       const payload = {
         name: formData.name.trim(),
         phone: formData.phone.trim(),
@@ -182,7 +180,6 @@ export default function ApplicationModal({ isOpen, onClose, initialRole, jobId }
         message: formData.message.trim(),
         job_id: jobId === 'general-application' ? null : jobId,
         status: 'New',
-        application_number: generatedAppNumber,
         resume_url,
         resume_name,
         resume_data,
@@ -206,14 +203,7 @@ export default function ApplicationModal({ isOpen, onClose, initialRole, jobId }
       }
 
       const finalAppId = savedData.id || 'app_' + Date.now();
-      const finalAppNumber = savedData.application_number || generatedAppNumber;
-
-      if (hasCustomSupabase()) {
-        try {
-          const { resume_data: _omitted, ...supabasePayload } = payload;
-          await supabase.from('applications').insert([supabasePayload]);
-        } catch {}
-      }
+      const finalAppNumber = savedData.application_number || 'Pending';
 
       setApplicationId(finalAppId);
       setApplicationNumber(finalAppNumber);

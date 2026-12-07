@@ -1,5 +1,4 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { supabase, hasCustomSupabase } from '../../lib/supabase';
 import { notifyJobsUpdated, subscribeToJobsUpdates, subscribeToApplicationsUpdates } from '../../services/jobsSync';
 import { normalizeJobRecord, mergeJobUpdate, normalizeJobStatus } from '../../utils/jobUtils';
 import { normalizeApplicationRecord, normalizeApplicationStatus } from '../../utils/applicationUtils';
@@ -151,19 +150,6 @@ export const AdminProvider = ({ children }) => {
         }
       }
 
-      if (loadedApps.length === 0 && hasCustomSupabase()) {
-        try {
-          const { data: appsData, error: appsError } = await supabase
-            .from('applications')
-            .select('*');
-          if (!appsError && appsData) {
-            loadedApps = appsData;
-          }
-        } catch (e) {
-          console.warn('Applications remote fetch error:', e);
-        }
-      }
-
       const formattedApps = loadedApps.map((app, idx) => normalizeApplicationRecord(app, idx));
 
       // 3. Fetch recruiters, interviews, and storage health
@@ -270,14 +256,6 @@ export const AdminProvider = ({ children }) => {
             : app
         )
       );
-
-      if (hasCustomSupabase()) {
-        try {
-          await supabase.from('applications').update({ status: finalStatus }).eq('id', id);
-        } catch (err) {
-          console.warn('Failed to update status in Supabase:', err);
-        }
-      }
 
       return { success: true };
     } catch (err) {

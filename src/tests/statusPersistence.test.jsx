@@ -1,6 +1,4 @@
 import React from 'react';
-import fs from 'fs';
-import path from 'path';
 import http from 'http';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { render, screen, waitFor, cleanup } from '@testing-library/react';
@@ -12,13 +10,11 @@ import Jobs from '../admin/pages/Jobs';
 import Careers from '../pages/Careers';
 import { normalizeJobRecord, mergeJobUpdate, normalizeJobStatus } from '../utils/jobUtils';
 
-const DB_PATH = path.resolve(process.cwd(), 'db.json');
-
 let server;
 let baseUrl;
-let originalDbSnapshot;
 let adminToken;
 const realFetch = globalThis.fetch;
+const createdJobIds = [];
 
 const startTestServer = async () => {
   const srv = http.createServer(apiServer);
@@ -33,8 +29,6 @@ const startTestServer = async () => {
 };
 
 beforeAll(async () => {
-  originalDbSnapshot = fs.readFileSync(DB_PATH, 'utf8');
-
   global.IntersectionObserver = class {
     constructor() {}
     observe() { return null; }
@@ -63,12 +57,17 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  for (const jobId of createdJobIds) {
+    try {
+      await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` }
+      });
+    } catch {}
+  }
   globalThis.fetch = realFetch;
   if (server) {
     await new Promise((resolve) => server.close(resolve));
-  }
-  if (originalDbSnapshot !== undefined) {
-    fs.writeFileSync(DB_PATH, originalDbSnapshot, 'utf8');
   }
 });
 
@@ -92,7 +91,7 @@ const renderPublicCareers = () =>
     </MemoryRouter>
   );
 
-describe('Job Publishing Status Persistence Suite (Tests 1-11)', () => {
+describe('Job Publishing Status Persistence Suite against Supabase (Tests 1-11)', () => {
   let job1Id;
   let job1Slug;
   let job2Id;
@@ -103,10 +102,10 @@ describe('Job Publishing Status Persistence Suite (Tests 1-11)', () => {
     expect(normalizeJobStatus('closed')).toBe('Closed');
     expect(normalizeJobStatus('draft')).toBe('Draft');
 
-    const normalized = normalizeJobRecord({ id: 99, title: 'Test', status: 'published' });
+    const normalized = normalizeJobRecord({ id: 'abc', title: 'Test', status: 'published' });
     expect(normalized.status).toBe('Published');
 
-    const existing = normalizeJobRecord({ id: 100, title: 'Cloud Eng', status: 'Published' });
+    const existing = normalizeJobRecord({ id: 'def', title: 'Cloud Eng', status: 'Published' });
     const partial1 = mergeJobUpdate(existing, { description: 'Updated desc' });
     expect(partial1.status).toBe('Published');
 
@@ -114,7 +113,7 @@ describe('Job Publishing Status Persistence Suite (Tests 1-11)', () => {
     expect(partial2.status).toBe('Published');
   });
 
-  it('TEST 1 & TEST 2: Create & Publish a new job -> persists as Published across Admin refresh', async () => {
+  it('TEST 1 & TEST 2: Create & Publish a new job -> persists as Published in Supabase across Admin refresh', async () => {
     localStorage.setItem('hireheaven_admin_auth', 'true');
     localStorage.setItem('hireheaven_admin_token', adminToken);
 
@@ -135,7 +134,6 @@ describe('Job Publishing Status Persistence Suite (Tests 1-11)', () => {
         salary_max: '22',
         experience: '7–10 Years',
         employment_type: 'Full Time',
-        openings: 2,
         status: 'Published'
       })
     });
@@ -145,10 +143,7 @@ describe('Job Publishing Status Persistence Suite (Tests 1-11)', () => {
     expect(created.status).toBe('Published');
     job1Id = created.id;
     job1Slug = created.job_id;
-
-    const dbOnDisk = JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
-    const diskJob = dbOnDisk.jobs.find((j) => j.id === job1Id);
-    expect(diskJob.status).toBe('Published');
+    createdJobIds.push(job1Id);
 
     renderAdminJobs();
     await waitFor(() => {
@@ -197,7 +192,7 @@ describe('Job Publishing Status Persistence Suite (Tests 1-11)', () => {
     cleanup();
   });
 
-  it('TEST 6: Partial edit of published job description preserves Published status', async () => {
+  it('TEST 6: Partial edit of published job description preserves Published status in Supabase', async () => {
     const patchRes = await fetch(`/api/jobs/${encodeURIComponent(job1Id)}`, {
       method: 'PATCH',
       headers: {
@@ -213,10 +208,6 @@ describe('Job Publishing Status Persistence Suite (Tests 1-11)', () => {
     const updated = await patchRes.json();
     expect(updated.status).toBe('Published');
     expect(updated.description).toContain('Updated enterprise zero-trust');
-
-    const dbOnDisk = JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
-    const diskJob = dbOnDisk.jobs.find((j) => j.id === job1Id);
-    expect(diskJob.status).toBe('Published');
   });
 
   it('TEST 7 & TEST 8: Unpublishing to Draft hides job publicly and keeps Draft after refresh; re-publishing restores it', async () => {
@@ -233,7 +224,7 @@ describe('Job Publishing Status Persistence Suite (Tests 1-11)', () => {
 
     renderPublicCareers();
     await waitFor(() => {
-      expect(screen.getByText('Freshers Opportunity')).toBeInTheDocument();
+      expect(screen.getByText('Azure Architect')).toBeInTheDocument();
     });
     expect(screen.queryByText('Azure Security Architect Persistence Test')).not.toBeInTheDocument();
     cleanup();
@@ -277,12 +268,12 @@ describe('Job Publishing Status Persistence Suite (Tests 1-11)', () => {
         salary_max: '18',
         experience: '5–8 Years',
         employment_type: 'Full Time',
-        openings: 2,
         status: 'Published'
       })
     });
     expect(res2.status).toBe(201);
     job2Id = (await res2.json()).id;
+    createdJobIds.push(job2Id);
 
     window.innerWidth = 1280;
     window.dispatchEvent(new Event('resize'));
@@ -303,7 +294,7 @@ describe('Job Publishing Status Persistence Suite (Tests 1-11)', () => {
     cleanup();
   });
 
-  it('TEST 11: Server restart preserves all Published job statuses', async () => {
+  it('TEST 11: Serverless restart preserves all Published job statuses from Supabase', async () => {
     await new Promise((resolve) => server.close(resolve));
     server = await startTestServer();
 

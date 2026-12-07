@@ -27,23 +27,32 @@ const jsonServer = require('json-server');
 const cors = require('cors');
 
 const defaultDbPath = resolve(__dirname, '../db.json');
-let activeDbPath = defaultDbPath;
 
-// In Vercel / Lambda serverless environments, root bundle is read-only; /tmp is writable
-if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) {
-  const tmpDbPath = '/tmp/db.json';
-  if (!fs.existsSync(tmpDbPath)) {
-    try {
-      const initialData = fs.readFileSync(defaultDbPath, 'utf8');
-      fs.writeFileSync(tmpDbPath, initialData, 'utf8');
-    } catch (e) {
-      console.warn('Error initializing /tmp/db.json:', e);
-    }
+// ---------- Supabase Configuration (Project: gzspuubdjcllvejfqcmz) ----------
+const SUPA_URL = (
+  process.env.SUPABASE_URL ||
+  process.env.VITE_SUPABASE_URL ||
+  'https://gzspuubdjcllvejfqcmz.supabase.co'
+).replace(/\/$/, '');
+
+const SUPA_KEY =
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  process.env.SUPABASE_ANON_KEY ||
+  process.env.VITE_SUPABASE_ANON_KEY ||
+  'sb_publishable_iIOpVIjwNhrVF4Bdw1LI8A_Ai4LN1Xp';
+
+const SUPABASE_PROJECT_REF = 'gzspuubdjcllvejfqcmz';
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const readLocalSeedSettings = () => {
+  try {
+    const raw = fs.readFileSync(defaultDbPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed?.websiteSettings || {};
+  } catch {
+    return {};
   }
-  if (fs.existsSync(tmpDbPath)) {
-    activeDbPath = tmpDbPath;
-  }
-}
+};
 
 // ---------- Auth Configuration ----------
 const ADMIN_EMAILS = (
@@ -115,210 +124,154 @@ const requireAdmin = (req, res, next) => {
   next();
 };
 
-// ---------- Shared Remote + Disk Storage Adapter ----------
-const KV_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '';
-const KV_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
-const KV_DB_KEY = process.env.KV_DB_KEY || 'ks_hire_heaven_db_v1';
-
-const SUPA_URL = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
-const SUPA_KEY =
-  process.env.SUPABASE_SERVICE_ROLE_KEY ||
-  process.env.SUPABASE_ANON_KEY ||
-  process.env.VITE_SUPABASE_ANON_KEY ||
-  '';
-const hasRemoteSupabase = Boolean(
-  SUPA_URL && SUPA_KEY && !SUPA_URL.includes('gzspuubdjcllvejfqcmz')
-);
-const hasRemoteKV = Boolean(KV_URL && KV_TOKEN);
-
-const getStorageMode = () => {
-  if (hasRemoteKV) return 'upstash-kv';
-  if (hasRemoteSupabase) return 'supabase-rest';
-  if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) return 'vercel-tmp-json';
-  return 'local-db-json';
-};
-
-const readSeedFromDisk = () => {
-  try {
-    const raw = fs.readFileSync(activeDbPath, 'utf8');
-    const parsed = JSON.parse(raw);
-    return ensureStoreShape(parsed);
-  } catch {
-    try {
-      const fallbackRaw = fs.readFileSync(defaultDbPath, 'utf8');
-      return ensureStoreShape(JSON.parse(fallbackRaw));
-    } catch {
-      return ensureStoreShape({});
-    }
-  }
-};
-
-const ensureStoreShape = (data = {}) => ({
-  jobs: Array.isArray(data.jobs) ? data.jobs.map((j, i) => normalizeJobRecord(j, i)) : [],
-  applications: Array.isArray(data.applications)
-    ? data.applications.map((a, i) => normalizeApplicationRecord(a, i))
-    : [],
-  recruiters: Array.isArray(data.recruiters) ? data.recruiters : [],
-  interviews: Array.isArray(data.interviews) ? data.interviews : [],
-  websiteSettings:
-    data.websiteSettings && typeof data.websiteSettings === 'object' ? data.websiteSettings : {}
+// ---------- Supabase REST & Storage Helpers ----------
+const supaHeaders = (extra = {}) => ({
+  apikey: SUPA_KEY,
+  Authorization: `Bearer ${SUPA_KEY}`,
+  'Content-Type': 'application/json',
+  ...extra
 });
 
-const readStore = async () => {
-  if (hasRemoteKV) {
-    try {
-      const res = await fetch(`${KV_URL.replace(/\/$/, '')}`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${KV_TOKEN}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(['GET', KV_DB_KEY])
-      });
-      if (res.ok) {
-        const json = await res.json();
-        if (json && json.result) {
-          const parsed = typeof json.result === 'string' ? JSON.parse(json.result) : json.result;
-          if (parsed && typeof parsed === 'object') {
-            return ensureStoreShape(parsed);
-          }
-        } else {
-          const seed = readSeedFromDisk();
-          await writeStore(seed);
-          return seed;
-        }
-      }
-    } catch (err) {
-      console.warn('KV read fallback to local disk:', err?.message);
-    }
-  }
-
-  if (hasRemoteSupabase) {
-    try {
-      const base = SUPA_URL.replace(/\/$/, '');
-      const headers = {
-        apikey: SUPA_KEY,
-        Authorization: `Bearer ${SUPA_KEY}`
-      };
-      const [jobsRes, appsRes] = await Promise.all([
-        fetch(`${base}/rest/v1/jobs?select=*`, { headers }),
-        fetch(`${base}/rest/v1/applications?select=*`, { headers })
-      ]);
-      if (jobsRes.ok) {
-        const jobsData = await jobsRes.json();
-        const appsData = appsRes.ok ? await appsRes.json() : [];
-        if (Array.isArray(jobsData)) {
-          const seed = readSeedFromDisk();
-          return ensureStoreShape({
-            ...seed,
-            jobs: jobsData,
-            applications: Array.isArray(appsData) ? appsData : seed.applications
-          });
-        }
-      }
-    } catch (err) {
-      console.warn('Supabase read fallback to disk:', err?.message);
-    }
-  }
-
-  return readSeedFromDisk();
-};
-
-const writeStore = async (storeData) => {
-  const normalizedStore = ensureStoreShape(storeData);
-
-  if (hasRemoteKV) {
-    const res = await fetch(`${KV_URL.replace(/\/$/, '')}`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${KV_TOKEN}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(['SET', KV_DB_KEY, JSON.stringify(normalizedStore)])
-    });
-    if (!res.ok) {
-      throw new Error(`Remote KV write failed with status ${res.status}`);
-    }
-  }
-
+const supaRequest = async (pathWithQuery, options = {}) => {
+  const res = await fetch(`${SUPA_URL}${pathWithQuery}`, {
+    ...options,
+    headers: supaHeaders(options.headers || {})
+  });
+  const text = await res.text();
+  let json = null;
   try {
-    fs.writeFileSync(activeDbPath, JSON.stringify(normalizedStore, null, 2), 'utf8');
-  } catch (fsErr) {
-    if (!hasRemoteKV && !hasRemoteSupabase) {
-      throw new Error(`Database disk write failed: ${fsErr?.message}`);
-    }
-  }
-
-  try {
-    if (router && router.db) {
-      router.db.setState(normalizedStore);
-    }
+    json = text ? JSON.parse(text) : null;
   } catch {}
-
-  return normalizedStore;
+  if (!res.ok) {
+    const msg = json?.message || json?.error_description || json?.error || text || `Supabase HTTP ${res.status}`;
+    const err = new Error(msg);
+    err.status = res.status;
+    err.details = json;
+    throw err;
+  }
+  return json;
 };
 
-// Optional Supabase mirror helper when custom Supabase server credentials are configured
-const syncJobToSupabase = async (action, jobData, matchId) => {
-  if (!hasRemoteSupabase) return;
-  try {
-    const base = `${SUPA_URL.replace(/\/$/, '')}/rest/v1/jobs`;
-    const headers = {
+const buildJobFilter = (rawId) => {
+  const s = String(rawId || '').trim();
+  if (UUID_REGEX.test(s)) {
+    return `or=(id.eq.${s},job_id.eq.${encodeURIComponent(s)})`;
+  }
+  return `job_id=eq.${encodeURIComponent(s)}`;
+};
+
+const buildAppFilter = (rawId) => {
+  const s = String(rawId || '').trim();
+  if (UUID_REGEX.test(s)) {
+    return `id=eq.${s}`;
+  }
+  return `application_number=eq.${encodeURIComponent(s)}`;
+};
+
+// Strictly whitelist columns existing in Supabase public.jobs
+const toSupabaseJobRow = (job = {}, isInsert = false) => {
+  const row = {
+    job_id: job.job_id,
+    title: job.title,
+    department: job.department || 'Engineering',
+    location: job.location || 'Hyderabad',
+    employment_type: job.employment_type || 'Full Time',
+    experience: job.experience || 'Experienced',
+    salary: job.salary || '',
+    salary_min: job.salary_min !== undefined ? String(job.salary_min) : '',
+    salary_max: job.salary_max !== undefined ? String(job.salary_max) : '',
+    salary_currency: job.salary_currency || 'INR',
+    salary_period: job.salary_period || 'LPA',
+    description: job.description || '',
+    responsibilities: Array.isArray(job.responsibilities) ? job.responsibilities : [],
+    required_skills: Array.isArray(job.required_skills) ? job.required_skills : [],
+    status: normalizeJobStatus(job.status, 'Draft'),
+    updated_at: job.updated_at || new Date().toISOString(),
+    archived_at: job.archived_at || null
+  };
+  if (isInsert) {
+    row.created_at = job.created_at || new Date().toISOString();
+  }
+  return row;
+};
+
+// Strictly whitelist columns existing in Supabase public.applications
+const toSupabaseApplicationRow = (app = {}) => {
+  const row = {
+    job_id: app.job_id || null,
+    name: app.name,
+    email: app.email,
+    phone: app.phone,
+    experience: app.experience || '',
+    location: app.location || '',
+    currentctc: app.currentctc || app.currentCTC || null,
+    expectedctc: app.expectedctc || app.expectedCTC || null,
+    noticeperiod: app.noticeperiod || app.noticePeriod || '',
+    message: app.message || null,
+    role: app.role || null,
+    status: normalizeApplicationStatus(app.status || app.application_status || 'New'),
+    resume_url: app.resume_url || null,
+    resume_name: app.resume_name || app.resumeName || null
+  };
+  if (app.created_at) row.created_at = app.created_at;
+  if (app.application_number) row.application_number = app.application_number;
+  return row;
+};
+
+const toSupabaseSettingsRow = (settings = {}) => ({
+  company_name: settings.company_name || '',
+  phone: settings.phone || '',
+  email: settings.email || '',
+  address: settings.office_location || settings.address || '',
+  linkedin: settings.linkedin || '',
+  instagram: settings.instagram || ''
+});
+
+const uploadResumeToSupabaseStorage = async (resumeName, base64DataUrl) => {
+  if (!base64DataUrl || !base64DataUrl.startsWith('data:')) return null;
+  const match = base64DataUrl.match(/^data:([^;]+);base64,(.+)$/);
+  if (!match) return null;
+
+  const mime = match[1];
+  const buf = Buffer.from(match[2], 'base64');
+  const safeBase = (resumeName || 'resume.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const storagePath = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${safeBase}`;
+
+  const uploadRes = await fetch(`${SUPA_URL}/storage/v1/object/resumes/${storagePath}`, {
+    method: 'POST',
+    headers: {
       apikey: SUPA_KEY,
       Authorization: `Bearer ${SUPA_KEY}`,
-      'Content-Type': 'application/json',
-      Prefer: 'return=representation'
-    };
-    if (action === 'create') {
-      await fetch(base, { method: 'POST', headers, body: JSON.stringify(jobData) });
-    } else if (action === 'update') {
-      await fetch(`${base}?job_id=eq.${encodeURIComponent(String(matchId))}`, {
-        method: 'PATCH',
-        headers,
-        body: JSON.stringify(jobData)
-      });
-    } else if (action === 'delete') {
-      await fetch(`${base}?job_id=eq.${encodeURIComponent(String(matchId))}`, {
-        method: 'DELETE',
-        headers
-      });
-    }
-  } catch (err) {
-    console.warn('Supabase sync notice:', err?.message);
+      'Content-Type': mime
+    },
+    body: buf
+  });
+
+  if (!uploadRes.ok) {
+    const errText = await uploadRes.text();
+    throw new Error(`Resume storage upload failed: ${errText}`);
   }
+
+  return `${SUPA_URL}/storage/v1/object/public/resumes/${storagePath}`;
 };
 
-const syncApplicationToSupabase = async (action, appData, matchId) => {
-  if (!hasRemoteSupabase) return;
-  try {
-    const base = `${SUPA_URL.replace(/\/$/, '')}/rest/v1/applications`;
-    const headers = {
-      apikey: SUPA_KEY,
-      Authorization: `Bearer ${SUPA_KEY}`,
-      'Content-Type': 'application/json',
-      Prefer: 'return=representation'
-    };
-    if (action === 'create') {
-      const { resume_data: _omitted, ...cleanData } = appData;
-      await fetch(base, { method: 'POST', headers, body: JSON.stringify(cleanData) });
-    } else if (action === 'update') {
-      await fetch(`${base}?id=eq.${encodeURIComponent(String(matchId))}`, {
-        method: 'PATCH',
-        headers,
-        body: JSON.stringify(appData)
-      });
-    } else if (action === 'delete') {
-      await fetch(`${base}?id=eq.${encodeURIComponent(String(matchId))}`, {
-        method: 'DELETE',
-        headers
-      });
-    }
-  } catch (err) {
-    console.warn('Supabase application sync notice:', err?.message);
-  }
+const fetchJobsFromSupabase = async () => {
+  const rows = await supaRequest('/rest/v1/jobs?select=*&order=updated_at.desc');
+  return Array.isArray(rows) ? rows.map((j, idx) => normalizeJobRecord(j, idx)) : [];
 };
 
-// ---------- Express / json-server Setup ----------
+const fetchJobByIdFromSupabase = async (rawId) => {
+  const rows = await supaRequest(`/rest/v1/jobs?select=*&${buildJobFilter(rawId)}&limit=1`);
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  return normalizeJobRecord(rows[0], 0);
+};
+
+const fetchApplicationsFromSupabase = async () => {
+  const rows = await supaRequest('/rest/v1/applications?select=*&order=created_at.desc');
+  return Array.isArray(rows) ? rows.map((a, idx) => normalizeApplicationRecord(a, idx)) : [];
+};
+
+// ---------- Express Setup ----------
 const server = jsonServer.create();
 const middlewares = jsonServer.defaults({ noCache: true });
 
@@ -329,7 +282,6 @@ server.use(
   })
 );
 
-// Prevent browser, Vercel CDN, or proxy caching on all API routes
 server.use((req, res, next) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
   res.setHeader('Pragma', 'no-cache');
@@ -341,9 +293,68 @@ server.use((req, res, next) => {
 server.use(jsonServer.bodyParser);
 server.use(middlewares);
 
-const router = jsonServer.router(activeDbPath);
+// ---------- Health Check ----------
+const handleHealth = async (req, res) => {
+  try {
+    const [jobs, apps] = await Promise.all([
+      fetchJobsFromSupabase(),
+      fetchApplicationsFromSupabase()
+    ]);
+    const publishedCount = jobs.filter((j) => isJobPubliclyAvailable(j)).length;
+    res.json({
+      status: 'ok',
+      storageMode: 'supabase-postgres',
+      supabaseProject: SUPABASE_PROJECT_REF,
+      supabaseUrl: SUPA_URL,
+      persistentRemote: true,
+      jobsCount: jobs.length,
+      publishedJobsCount: publishedCount,
+      applicationsCount: apps.length,
+      timestamp: new Date().toISOString()
+    });
+  } catch (err) {
+    res.status(500).json({
+      status: 'error',
+      storageMode: 'supabase-postgres',
+      supabaseProject: SUPABASE_PROJECT_REF,
+      persistentRemote: false,
+      error: err?.message || 'Unable to connect to Supabase'
+    });
+  }
+};
+server.get('/health', handleHealth);
+server.get('/api/health', handleHealth);
 
-// ---------- Settings Normalization ----------
+// ---------- Admin Auth Routes ----------
+const handleAdminLogin = (req, res) => {
+  const { email, password } = req.body || {};
+  const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  if (!ADMIN_EMAILS.includes(normalizedEmail) || password !== ADMIN_PASSWORD) {
+    return res.status(401).json({ error: 'Invalid email or password.' });
+  }
+  const exp = Date.now() + TOKEN_TTL_MS;
+  const token = signToken({ email: normalizedEmail, role: 'Super Admin', exp });
+  res.json({
+    token,
+    expiresAt: new Date(exp).toISOString(),
+    user: { email: normalizedEmail, role: 'Super Admin' }
+  });
+};
+
+const handleAdminVerify = (req, res) => {
+  const admin = getAdminFromReq(req);
+  if (!admin) {
+    return res.status(401).json({ authenticated: false });
+  }
+  res.json({ authenticated: true, user: { email: admin.email, role: admin.role } });
+};
+
+server.post('/admin/login', handleAdminLogin);
+server.post('/api/admin/login', handleAdminLogin);
+server.get('/admin/verify', handleAdminVerify);
+server.get('/api/admin/verify', handleAdminVerify);
+
+// ---------- Website Settings Routes ----------
 const normalizeSettingsPayload = (current = {}, incoming = {}) => {
   const merged = { ...current, ...incoming };
 
@@ -404,75 +415,39 @@ const normalizeSettingsPayload = (current = {}, incoming = {}) => {
   };
 };
 
-// ---------- Health Check ----------
-const handleHealth = async (req, res) => {
-  try {
-    const store = await readStore();
-    const publishedCount = store.jobs.filter((j) => isJobPubliclyAvailable(j)).length;
-    res.json({
-      status: 'ok',
-      storageMode: getStorageMode(),
-      persistentRemote: hasRemoteKV || hasRemoteSupabase,
-      jobsCount: store.jobs.length,
-      publishedJobsCount: publishedCount,
-      applicationsCount: store.applications.length,
-      timestamp: new Date().toISOString()
-    });
-  } catch (err) {
-    res.status(500).json({ status: 'error', error: err?.message });
-  }
-};
-server.get('/health', handleHealth);
-server.get('/api/health', handleHealth);
-
-// ---------- Admin Auth Routes ----------
-const handleAdminLogin = (req, res) => {
-  const { email, password } = req.body || {};
-  const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
-  if (!ADMIN_EMAILS.includes(normalizedEmail) || password !== ADMIN_PASSWORD) {
-    return res.status(401).json({ error: 'Invalid email or password.' });
-  }
-  const exp = Date.now() + TOKEN_TTL_MS;
-  const token = signToken({ email: normalizedEmail, role: 'Super Admin', exp });
-  res.json({
-    token,
-    expiresAt: new Date(exp).toISOString(),
-    user: { email: normalizedEmail, role: 'Super Admin' }
-  });
-};
-
-const handleAdminVerify = (req, res) => {
-  const admin = getAdminFromReq(req);
-  if (!admin) {
-    return res.status(401).json({ authenticated: false });
-  }
-  res.json({ authenticated: true, user: { email: admin.email, role: admin.role } });
-};
-
-server.post('/admin/login', handleAdminLogin);
-server.post('/api/admin/login', handleAdminLogin);
-server.get('/admin/verify', handleAdminVerify);
-server.get('/api/admin/verify', handleAdminVerify);
-
-// ---------- Website Settings Routes ----------
 const handleGetSettings = async (req, res) => {
   try {
-    const store = await readStore();
-    res.json(store.websiteSettings || {});
+    const seed = readLocalSeedSettings();
+    const rows = await supaRequest('/rest/v1/settings?id=eq.1&select=*');
+    const row = Array.isArray(rows) && rows[0] ? rows[0] : {};
+    const combined = normalizeSettingsPayload(seed, {
+      ...row,
+      office_location: row.address || seed.office_location || 'Alt. F Begumpet'
+    });
+    res.json(combined);
   } catch (err) {
-    res.status(500).json({ error: 'Failed to fetch settings' });
+    res.status(500).json({ error: 'Failed to fetch settings from Supabase: ' + (err?.message || err) });
   }
 };
 
 const handlePutSettings = async (req, res) => {
   try {
-    const store = await readStore();
-    const updated = normalizeSettingsPayload(store.websiteSettings || {}, req.body || {});
-    store.websiteSettings = updated;
-    await writeStore(store);
-    res.json(updated);
+    const seed = readLocalSeedSettings();
+    const currentRows = await supaRequest('/rest/v1/settings?id=eq.1&select=*');
+    const currentRow = Array.isArray(currentRows) && currentRows[0] ? currentRows[0] : {};
+    const merged = normalizeSettingsPayload({ ...seed, ...currentRow }, req.body || {});
+    const supaPayload = toSupabaseSettingsRow(merged);
+
+    const updatedRows = await supaRequest('/rest/v1/settings?id=eq.1', {
+      method: 'PATCH',
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify(supaPayload)
+    });
+
+    const savedRow = Array.isArray(updatedRows) && updatedRows[0] ? updatedRows[0] : supaPayload;
+    res.json(normalizeSettingsPayload(merged, savedRow));
   } catch (err) {
-    res.status(500).json({ error: 'Failed to save settings: ' + (err?.message || err) });
+    res.status(500).json({ error: 'Failed to save settings to Supabase: ' + (err?.message || err) });
   }
 };
 
@@ -483,14 +458,7 @@ server.put('/api/websiteSettings', requireAdmin, handlePutSettings);
 server.post('/websiteSettings', requireAdmin, handlePutSettings);
 server.post('/api/websiteSettings', requireAdmin, handlePutSettings);
 
-// ---------- Jobs CRUD & Publishing Routes ----------
-const findJobIndex = (jobsList, rawId) => {
-  const target = String(rawId);
-  return jobsList.findIndex(
-    (j) => String(j.id) === target || String(j.job_id) === target
-  );
-};
-
+// ---------- Jobs CRUD & Publishing Routes (Supabase Public.Jobs) ----------
 const slugifyTitle = (title = '') => {
   const slug = String(title)
     .toLowerCase()
@@ -501,10 +469,8 @@ const slugifyTitle = (title = '') => {
 
 const handleGetJobs = async (req, res) => {
   try {
-    const store = await readStore();
     const isAdminScope = req.query.scope === 'admin' && Boolean(getAdminFromReq(req));
-
-    let list = store.jobs.map((j, idx) => normalizeJobRecord(j, idx));
+    let list = await fetchJobsFromSupabase();
 
     if (!isAdminScope) {
       list = list.filter((j) => isJobPubliclyAvailable(j));
@@ -512,7 +478,6 @@ const handleGetJobs = async (req, res) => {
       list = list.filter((j) => j.status === req.query.status);
     }
 
-    // Optional server-side filtering
     const q = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
     if (q) {
       list = list.filter(
@@ -538,7 +503,6 @@ const handleGetJobs = async (req, res) => {
       list = list.filter((j) => matchesExperienceFilter(j.experience, req.query.experience));
     }
 
-    // Optional sorting
     const sortBy = req.query.sort || 'newest';
     if (sortBy === 'newest') {
       list.sort((a, b) => {
@@ -554,7 +518,6 @@ const handleGetJobs = async (req, res) => {
       list.sort((a, b) => a.title.localeCompare(b.title));
     }
 
-    // Optional pagination when ?page= is explicitly passed
     if (req.query.page !== undefined) {
       const page = Math.max(1, parseInt(req.query.page, 10) || 1);
       const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 9));
@@ -566,20 +529,18 @@ const handleGetJobs = async (req, res) => {
 
     res.json(list);
   } catch (err) {
-    res.status(500).json({ error: 'Failed to retrieve jobs.' });
+    res.status(500).json({ error: 'Failed to retrieve jobs from Supabase: ' + (err?.message || err) });
   }
 };
 
 const handleGetJobById = async (req, res) => {
   try {
-    const store = await readStore();
-    const idx = findJobIndex(store.jobs, req.params.id);
-    if (idx === -1) {
+    const job = await fetchJobByIdFromSupabase(req.params.id);
+    if (!job) {
       return res.status(404).json({ error: 'Job posting not found.' });
     }
-    const job = normalizeJobRecord(store.jobs[idx], idx);
-    const isAdmin = Boolean(getAdminFromReq(req)) && req.query.scope === 'admin';
 
+    const isAdmin = Boolean(getAdminFromReq(req)) && req.query.scope === 'admin';
     if (!isAdmin && !isJobPubliclyAvailable(job)) {
       return res.status(404).json({
         error: isJobExpired(job)
@@ -590,25 +551,20 @@ const handleGetJobById = async (req, res) => {
 
     res.json(job);
   } catch (err) {
-    res.status(500).json({ error: 'Failed to load job details.' });
+    res.status(500).json({ error: 'Failed to load job details from Supabase: ' + (err?.message || err) });
   }
 };
 
 const handleCreateJob = async (req, res) => {
   try {
     const incoming = req.body || {};
-    const store = await readStore();
     const nowIso = new Date().toISOString();
 
     const baseSlug = slugifyTitle(incoming.title);
-    let uniqueJobId = incoming.job_id && String(incoming.job_id).trim()
-      ? String(incoming.job_id).trim()
-      : `${baseSlug}-${Date.now().toString(36)}`;
-
-    // Guarantee uniqueness
-    if (findJobIndex(store.jobs, uniqueJobId) !== -1) {
-      uniqueJobId = `${baseSlug}-${Date.now().toString(36)}-${Math.floor(Math.random() * 1000)}`;
-    }
+    const uniqueJobId =
+      incoming.job_id && String(incoming.job_id).trim()
+        ? String(incoming.job_id).trim()
+        : `${baseSlug}-${Date.now().toString(36)}`;
 
     const incomingStatus = normalizeJobStatus(
       incoming.status ?? incoming.jobStatus ?? incoming.job_status,
@@ -618,13 +574,12 @@ const handleCreateJob = async (req, res) => {
     const candidate = normalizeJobRecord(
       {
         ...incoming,
-        id: incoming.id || `job_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
         job_id: uniqueJobId,
         status: incomingStatus,
         created_at: nowIso,
         updated_at: nowIso
       },
-      store.jobs.length,
+      0,
       { defaultStatus: incomingStatus }
     );
 
@@ -636,31 +591,28 @@ const handleCreateJob = async (req, res) => {
       });
     }
 
-    store.jobs.unshift(candidate);
-    const savedStore = await writeStore(store);
-    await syncJobToSupabase('create', candidate);
+    const supaRow = toSupabaseJobRow(candidate, true);
+    const inserted = await supaRequest('/rest/v1/jobs', {
+      method: 'POST',
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify(supaRow)
+    });
 
-    const verifiedIdx = findJobIndex(savedStore.jobs, candidate.id);
-    const verifiedJob = verifiedIdx !== -1 ? savedStore.jobs[verifiedIdx] : candidate;
-
-    res.status(201).json(verifiedJob);
+    const saved = Array.isArray(inserted) && inserted[0] ? normalizeJobRecord(inserted[0], 0) : candidate;
+    res.status(201).json(saved);
   } catch (err) {
-    res.status(500).json({ error: 'Failed to create job: ' + (err?.message || err) });
+    res.status(err.status || 500).json({ error: 'Failed to create job in Supabase: ' + (err?.message || err) });
   }
 };
 
 const handleUpdateJob = async (req, res) => {
   try {
-    const store = await readStore();
-    const idx = findJobIndex(store.jobs, req.params.id);
-    if (idx === -1) {
+    const existing = await fetchJobByIdFromSupabase(req.params.id);
+    if (!existing) {
       return res.status(404).json({ error: 'Job posting not found.' });
     }
 
-    const existing = store.jobs[idx];
-    const incoming = req.body || {};
-
-    const updated = mergeJobUpdate(existing, incoming, idx);
+    const updated = mergeJobUpdate(existing, req.body || {}, 0);
     const validation = validateJobPayload(updated);
     if (!validation.valid) {
       return res.status(400).json({
@@ -669,47 +621,44 @@ const handleUpdateJob = async (req, res) => {
       });
     }
 
-    store.jobs[idx] = updated;
-    const savedStore = await writeStore(store);
-    await syncJobToSupabase('update', updated, updated.job_id);
+    const supaRow = toSupabaseJobRow(updated, false);
+    const patched = await supaRequest(`/rest/v1/jobs?id=eq.${existing.id}`, {
+      method: 'PATCH',
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify(supaRow)
+    });
 
-    const verifiedIdx = findJobIndex(savedStore.jobs, updated.id);
-    const verifiedJob = verifiedIdx !== -1 ? savedStore.jobs[verifiedIdx] : updated;
-
-    res.json(verifiedJob);
+    const saved = Array.isArray(patched) && patched[0] ? normalizeJobRecord(patched[0], 0) : updated;
+    res.json(saved);
   } catch (err) {
-    res.status(500).json({ error: 'Failed to update job: ' + (err?.message || err) });
+    res.status(err.status || 500).json({ error: 'Failed to update job in Supabase: ' + (err?.message || err) });
   }
 };
 
 const handleStatusAction = (targetStatus) => async (req, res) => {
   try {
-    const store = await readStore();
-    const idx = findJobIndex(store.jobs, req.params.id);
-    if (idx === -1) {
+    const existing = await fetchJobByIdFromSupabase(req.params.id);
+    if (!existing) {
       return res.status(404).json({ error: 'Job posting not found.' });
     }
 
     const normalizedTarget = normalizeJobStatus(targetStatus, 'Draft');
-    const updated = mergeJobUpdate(
-      store.jobs[idx],
-      {
-        status: normalizedTarget,
-        archived_at: normalizedTarget === 'Archived' ? new Date().toISOString() : null
-      },
-      idx
-    );
+    const patchBody = {
+      status: normalizedTarget,
+      archived_at: normalizedTarget === 'Archived' ? new Date().toISOString() : null,
+      updated_at: new Date().toISOString()
+    };
 
-    store.jobs[idx] = updated;
-    const savedStore = await writeStore(store);
-    await syncJobToSupabase('update', updated, updated.job_id);
+    const patched = await supaRequest(`/rest/v1/jobs?id=eq.${existing.id}`, {
+      method: 'PATCH',
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify(patchBody)
+    });
 
-    const verifiedIdx = findJobIndex(savedStore.jobs, updated.id);
-    const verifiedJob = verifiedIdx !== -1 ? savedStore.jobs[verifiedIdx] : updated;
-
-    res.json(verifiedJob);
+    const saved = Array.isArray(patched) && patched[0] ? normalizeJobRecord(patched[0], 0) : { ...existing, ...patchBody };
+    res.json(saved);
   } catch (err) {
-    res.status(500).json({ error: `Failed to set status to ${targetStatus}: ` + (err?.message || err) });
+    res.status(err.status || 500).json({ error: `Failed to set job status to ${targetStatus}: ` + (err?.message || err) });
   }
 };
 
@@ -724,21 +673,19 @@ const handlePatchJobStatus = async (req, res) => {
 
 const handleDeleteJob = async (req, res) => {
   try {
-    const store = await readStore();
-    const idx = findJobIndex(store.jobs, req.params.id);
-    if (idx === -1) {
+    const existing = await fetchJobByIdFromSupabase(req.params.id);
+    if (!existing) {
       return res.status(404).json({ error: 'Job posting not found.' });
     }
 
-    const removed = store.jobs[idx];
-    // Remove only the job record; existing applications remain preserved for compliance/audit
-    store.jobs.splice(idx, 1);
-    await writeStore(store);
-    await syncJobToSupabase('delete', null, removed.job_id || removed.id);
+    // Preserve existing candidate applications referencing this job_id if needed
+    await supaRequest(`/rest/v1/jobs?id=eq.${existing.id}`, {
+      method: 'DELETE'
+    });
 
-    res.json({ deleted: true, id: removed.id, job_id: removed.job_id });
+    res.json({ deleted: true, id: existing.id, job_id: existing.job_id });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to delete job: ' + (err?.message || err) });
+    res.status(err.status || 500).json({ error: 'Failed to delete job from Supabase: ' + (err?.message || err) });
   }
 };
 
@@ -764,7 +711,7 @@ server.patch('/api/jobs/:id/status', requireAdmin, handlePatchJobStatus);
 server.delete('/jobs/:id', requireAdmin, handleDeleteJob);
 server.delete('/api/jobs/:id', requireAdmin, handleDeleteJob);
 
-// ---------- Applications Routes ----------
+// ---------- Applications Routes (Supabase Public.Applications + Storage) ----------
 const VALID_APP_STATUSES = [
   ...APPLICATION_STATUSES,
   'Pipeline',
@@ -774,12 +721,12 @@ const VALID_APP_STATUSES = [
 
 const handleGetApplications = async (req, res) => {
   try {
-    const store = await readStore();
-    let list = store.applications.map((a, idx) => normalizeApplicationRecord(a, idx));
-
+    let list = await fetchApplicationsFromSupabase();
     const jobFilter = req.params.jobId || req.query.job_id || req.query.job;
+
     if (jobFilter) {
-      list = list.filter((app) => doesApplicationMatchJob(app, jobFilter, store.jobs));
+      const jobs = await fetchJobsFromSupabase();
+      list = list.filter((app) => doesApplicationMatchJob(app, jobFilter, jobs));
     }
 
     if (req.query.status && req.query.status !== 'All') {
@@ -813,7 +760,7 @@ const handleGetApplications = async (req, res) => {
 
     res.json(list);
   } catch (err) {
-    res.status(500).json({ error: 'Failed to fetch applications.' });
+    res.status(500).json({ error: 'Failed to fetch applications from Supabase: ' + (err?.message || err) });
   }
 };
 
@@ -843,15 +790,12 @@ const handleCreateApplication = async (req, res) => {
       return res.status(400).json({ error: 'Please provide a valid email address.' });
     }
 
-    const store = await readStore();
     let matchedJob = null;
-
     if (body.job_id && body.job_id !== 'general-application') {
-      const idx = findJobIndex(store.jobs, body.job_id);
-      if (idx === -1) {
+      matchedJob = await fetchJobByIdFromSupabase(body.job_id);
+      if (!matchedJob) {
         return res.status(404).json({ error: 'The selected job opening could not be found.' });
       }
-      matchedJob = normalizeJobRecord(store.jobs[idx], idx);
       if (!isJobPubliclyAvailable(matchedJob)) {
         return res.status(403).json({
           error: isJobExpired(matchedJob)
@@ -861,161 +805,111 @@ const handleCreateApplication = async (req, res) => {
       }
     }
 
-    let resumeData = null;
-    if (typeof body.resume_data === 'string' && body.resume_data.startsWith('data:')) {
+    let resumeUrl = body.resume_url || null;
+    const resumeName = body.resume_name || body.resumeName || null;
+
+    if (!resumeUrl && typeof body.resume_data === 'string' && body.resume_data.startsWith('data:')) {
       if (body.resume_data.length > 4_800_000) {
         return res.status(400).json({ error: 'Resume file exceeds maximum allowed upload size.' });
       }
-      resumeData = body.resume_data;
+      resumeUrl = await uploadResumeToSupabaseStorage(resumeName, body.resume_data);
     }
 
-    const numericIds = store.applications
-      .map((a) => Number(a.id))
-      .filter((n) => Number.isFinite(n));
-    const nextId = numericIds.length > 0 ? Math.max(...numericIds) + 1 : 1;
-    const nowIso = new Date().toISOString();
+    const insertRow = toSupabaseApplicationRow({
+      job_id: matchedJob ? matchedJob.job_id : null,
+      name,
+      email,
+      phone,
+      experience,
+      location,
+      currentctc: body.currentctc || body.currentCTC || null,
+      expectedctc: body.expectedctc || body.expectedCTC || null,
+      noticeperiod,
+      message: typeof (body.message || body.cover_letter) === 'string' ? (body.message || body.cover_letter).trim() : null,
+      role: matchedJob ? matchedJob.title : role,
+      status: 'New',
+      resume_url: resumeUrl,
+      resume_name: resumeName,
+      created_at: new Date().toISOString()
+    });
 
-    const existingAppNums = new Set(store.applications.map((a) => a.application_number));
-    let appNumber = body.application_number || `KSHH-${Math.floor(100000 + Math.random() * 900000)}`;
-    while (existingAppNums.has(appNumber)) {
-      appNumber = `KSHH-${Math.floor(100000 + Math.random() * 900000)}`;
-    }
+    const inserted = await supaRequest('/rest/v1/applications', {
+      method: 'POST',
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify(insertRow)
+    });
 
-    const newApp = normalizeApplicationRecord(
-      {
-        id: nextId,
-        application_id: appNumber,
-        application_number: appNumber,
-        name,
-        applicant_name: name,
-        phone,
-        applicant_phone: phone,
-        email,
-        applicant_email: email,
-        role: matchedJob ? matchedJob.title : role,
-        job_id: matchedJob ? matchedJob.job_id : (body.job_id || null),
-        experience,
-        location,
-        currentctc: body.currentctc || body.currentCTC || '',
-        expectedctc: body.expectedctc || body.expectedCTC || '',
-        noticeperiod,
-        message: typeof (body.message || body.cover_letter) === 'string' ? (body.message || body.cover_letter).trim() : '',
-        status: 'New',
-        resume_name: body.resume_name || body.resumeName || null,
-        resumeName: body.resume_name || body.resumeName || null,
-        resume_url: body.resume_url || null,
-        resume_data: resumeData,
-        applied_at: nowIso,
-        created_at: nowIso,
-        dateApplied: nowIso
-      },
-      store.applications.length
-    );
-
-    // Independent INSERT: never overwrite existing application records
-    store.applications.unshift(newApp);
-    await writeStore(store);
-    await syncApplicationToSupabase('create', newApp);
+    const rawSaved = Array.isArray(inserted) && inserted[0] ? inserted[0] : insertRow;
+    const savedApp = normalizeApplicationRecord(rawSaved, 0);
 
     res.status(201).json({
-      id: newApp.id,
-      application_id: newApp.application_id,
-      application_number: newApp.application_number,
-      role: newApp.role,
-      job_id: newApp.job_id,
-      status: newApp.status,
-      applied_at: newApp.applied_at,
-      created_at: newApp.created_at
+      id: savedApp.id,
+      application_id: savedApp.application_id,
+      application_number: savedApp.application_number,
+      role: savedApp.role,
+      job_id: savedApp.job_id,
+      status: savedApp.status,
+      resume_url: savedApp.resume_url,
+      resume_name: savedApp.resume_name,
+      applied_at: savedApp.applied_at,
+      created_at: savedApp.created_at
     });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to submit application: ' + (err?.message || err) });
+    res.status(err.status || 500).json({ error: 'Failed to submit application to Supabase: ' + (err?.message || err) });
   }
 };
 
 const handleUpdateApplication = async (req, res) => {
   try {
-    const store = await readStore();
-    const targetId = String(req.params.id);
-    const idx = store.applications.findIndex(
-      (a) => String(a.id) === targetId || String(a.application_id) === targetId
-    );
-    if (idx === -1) {
-      return res.status(404).json({ error: 'Application not found.' });
-    }
-
     const nextStatusRaw = req.body?.status ?? req.body?.application_status;
     if (nextStatusRaw && !VALID_APP_STATUSES.includes(nextStatusRaw)) {
       return res.status(400).json({ error: 'Invalid application status.' });
     }
 
-    const normalizedNextStatus = nextStatusRaw
-      ? normalizeApplicationStatus(nextStatusRaw)
-      : store.applications[idx].status;
+    const patchBody = {};
+    if (nextStatusRaw) {
+      patchBody.status = normalizeApplicationStatus(nextStatusRaw);
+    }
+    if (req.body?.message !== undefined) patchBody.message = req.body.message;
 
-    const updatedApp = normalizeApplicationRecord(
-      {
-        ...store.applications[idx],
-        ...req.body,
-        id: store.applications[idx].id,
-        status: normalizedNextStatus,
-        application_status: normalizedNextStatus,
-        updated_at: new Date().toISOString()
-      },
-      idx
-    );
+    const patched = await supaRequest(`/rest/v1/applications?${buildAppFilter(req.params.id)}`, {
+      method: 'PATCH',
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify(patchBody)
+    });
 
-    store.applications[idx] = updatedApp;
-    await writeStore(store);
-    await syncApplicationToSupabase('update', { status: updatedApp.status }, updatedApp.id);
-    res.json(updatedApp);
+    if (!Array.isArray(patched) || patched.length === 0) {
+      return res.status(404).json({ error: 'Application not found.' });
+    }
+
+    res.json(normalizeApplicationRecord(patched[0], 0));
   } catch (err) {
-    res.status(500).json({ error: 'Failed to update application.' });
+    res.status(err.status || 500).json({ error: 'Failed to update application in Supabase: ' + (err?.message || err) });
   }
 };
 
 const handleDeleteApplication = async (req, res) => {
   try {
-    const store = await readStore();
-    const targetId = String(req.params.id);
-    const idx = store.applications.findIndex(
-      (a) => String(a.id) === targetId || String(a.application_id) === targetId
-    );
-    if (idx === -1) {
+    const deleted = await supaRequest(`/rest/v1/applications?${buildAppFilter(req.params.id)}`, {
+      method: 'DELETE',
+      headers: { Prefer: 'return=representation' }
+    });
+    if (!Array.isArray(deleted) || deleted.length === 0) {
       return res.status(404).json({ error: 'Application not found.' });
     }
-
-    const removed = store.applications[idx];
-    store.applications.splice(idx, 1);
-    await writeStore(store);
-    await syncApplicationToSupabase('delete', null, removed.id);
-
-    res.json({ deleted: true, id: removed.id });
+    res.json({ deleted: true, id: deleted[0].id });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to delete application: ' + (err?.message || err) });
+    res.status(err.status || 500).json({ error: 'Failed to delete application from Supabase: ' + (err?.message || err) });
   }
 };
 
 const handleDownloadApplicationResume = async (req, res) => {
   try {
-    const store = await readStore();
-    const targetId = String(req.params.id);
-    const app = store.applications.find(
-      (a) => String(a.id) === targetId || String(a.application_id) === targetId
-    );
-    if (!app) {
+    const rows = await supaRequest(`/rest/v1/applications?select=id,resume_url,resume_name&${buildAppFilter(req.params.id)}&limit=1`);
+    if (!Array.isArray(rows) || rows.length === 0) {
       return res.status(404).json({ error: 'Application not found.' });
     }
-    if (app.resume_data && app.resume_data.startsWith('data:')) {
-      const match = app.resume_data.match(/^data:([^;]+);base64,(.+)$/);
-      if (match) {
-        const mime = match[1];
-        const buf = Buffer.from(match[2], 'base64');
-        const safeName = (app.resume_name || app.resumeName || 'resume.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
-        res.setHeader('Content-Type', mime);
-        res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
-        return res.send(buf);
-      }
-    }
+    const app = rows[0];
     if (app.resume_url) {
       return res.redirect(app.resume_url);
     }
@@ -1040,23 +934,10 @@ server.delete('/api/applications/:id', requireAdmin, handleDeleteApplication);
 server.get('/applications/:id/resume', requireAdmin, handleDownloadApplicationResume);
 server.get('/api/applications/:id/resume', requireAdmin, handleDownloadApplicationResume);
 
-// ---------- Protected Recruiters & Interviews ----------
-const handleGetCollection = (key) => async (req, res) => {
-  try {
-    const store = await readStore();
-    res.json(store[key] || []);
-  } catch (err) {
-    res.status(500).json({ error: `Failed to fetch ${key}.` });
-  }
-};
-
-server.get('/recruiters', requireAdmin, handleGetCollection('recruiters'));
-server.get('/api/recruiters', requireAdmin, handleGetCollection('recruiters'));
-server.get('/interviews', requireAdmin, handleGetCollection('interviews'));
-server.get('/api/interviews', requireAdmin, handleGetCollection('interviews'));
-
-// Fallback json-server router for any other routes
-server.use('/api', router);
-server.use(router);
+// ---------- Recruiters & Interviews (Empty Array Fallback when not yet provisioned in Supabase) ----------
+server.get('/recruiters', requireAdmin, (req, res) => res.json([]));
+server.get('/api/recruiters', requireAdmin, (req, res) => res.json([]));
+server.get('/interviews', requireAdmin, (req, res) => res.json([]));
+server.get('/api/interviews', requireAdmin, (req, res) => res.json([]));
 
 export default server;
