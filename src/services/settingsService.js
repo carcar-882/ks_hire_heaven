@@ -222,12 +222,21 @@ export const saveSettings = async (newSettings, options = {}) => {
   // 1. Send authoritative update to backend database API (/api/websiteSettings)
   if (typeof window !== 'undefined') {
     try {
+      let authHeaders = {};
+      try {
+        const token = localStorage.getItem('hireheaven_admin_token');
+        if (token) authHeaders = { Authorization: `Bearer ${token}` };
+      } catch {}
+
+      const headers = {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-cache, no-store',
+        ...authHeaders
+      };
+
       const res = await fetch('/api/websiteSettings', {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          'Cache-Control': 'no-cache, no-store'
-        },
+        headers,
         body: JSON.stringify(normalizedIncoming)
       });
 
@@ -241,10 +250,7 @@ export const saveSettings = async (newSettings, options = {}) => {
         // Fallback attempt with POST
         const postRes = await fetch('/api/websiteSettings', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Cache-Control': 'no-cache, no-store'
-          },
+          headers,
           body: JSON.stringify(normalizedIncoming)
         });
         if (postRes.ok) {
@@ -254,7 +260,12 @@ export const saveSettings = async (newSettings, options = {}) => {
           }
           remoteSuccess = true;
         } else {
-          remoteError = `Server responded with status ${res.status}`;
+          let errBody = '';
+          try {
+            const errJson = await res.json();
+            errBody = errJson?.error || '';
+          } catch {}
+          remoteError = errBody || `Server responded with status ${res.status}`;
         }
       }
     } catch (err) {

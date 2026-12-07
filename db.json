@@ -8,7 +8,7 @@
       "location": "Hyderabad",
       "employment_type": "Full Time",
       "experience": "Freshers",
-      "salary": "₹3.5 LPA – ₹4 LPA",
+      "salary": "₹3.5–4 LPA",
       "salary_min": "3.5",
       "salary_max": "4",
       "salary_currency": "INR",
@@ -27,7 +27,18 @@
         "Strong analytical and problem-solving abilities",
         "Effective written and verbal communication skills"
       ],
-      "status": "Published"
+      "status": "Published",
+      "category": "Early Careers / Freshers",
+      "package": "₹3.5–4 LPA",
+      "openings": 1,
+      "application_deadline": "",
+      "requiredSkills": [
+        "Eligible Candidates: Freshers",
+        "Basic programming understanding (Python, Java, JavaScript, or C#)",
+        "Familiarity with cloud concepts or eager willingness to learn",
+        "Strong analytical and problem-solving abilities",
+        "Effective written and verbal communication skills"
+      ]
     },
     {
       "id": 1,
@@ -37,7 +48,7 @@
       "location": "Hyderabad",
       "employment_type": "Full Time",
       "experience": "10–15 Years",
-      "salary": "₹10–15 LPA",
+      "salary": "₹7–14 LPA",
       "description": "We are looking for an experienced Azure Architect to lead enterprise-scale cloud infrastructure transformation and Azure IaaS migration initiatives.",
       "responsibilities": [
         "Design enterprise-grade Azure cloud architecture.",
@@ -88,7 +99,13 @@
       ],
       "salary_min": "7",
       "salary_max": "14",
-      "updated_at": "2026-10-05T15:59:49.232Z"
+      "updated_at": "2026-10-05T15:59:49.232Z",
+      "category": "Azure Architecture",
+      "salary_currency": "INR",
+      "salary_period": "LPA",
+      "package": "₹7–14 LPA",
+      "openings": 1,
+      "application_deadline": ""
     },
     {
       "id": 2,
@@ -143,7 +160,15 @@
         "Disaster Recovery",
         "Hybrid Cloud",
         "Enterprise Cloud Architecture"
-      ]
+      ],
+      "category": "Azure Cloud",
+      "salary_currency": "INR",
+      "salary_period": "LPA",
+      "salary_min": "10",
+      "salary_max": "15",
+      "package": "₹10–15 LPA",
+      "openings": 1,
+      "application_deadline": ""
     },
     {
       "id": 3,
@@ -204,7 +229,15 @@
         "Routing",
         "Hybrid Networking",
         "Network Security"
-      ]
+      ],
+      "category": "Azure Networking",
+      "salary_currency": "INR",
+      "salary_period": "LPA",
+      "salary_min": "7",
+      "salary_max": "11",
+      "package": "₹7–11 LPA",
+      "openings": 1,
+      "application_deadline": ""
     },
     {
       "id": 4,
@@ -254,7 +287,15 @@
         "PowerShell",
         "Azure CLI",
         "Cloud Infrastructure"
-      ]
+      ],
+      "category": "Azure Cloud",
+      "salary_currency": "INR",
+      "salary_period": "LPA",
+      "salary_min": "7",
+      "salary_max": "11",
+      "package": "₹7–11 LPA",
+      "openings": 1,
+      "application_deadline": ""
     },
     {
       "id": 5,
@@ -291,7 +332,28 @@
         "Docker",
         "Automation"
       ],
-      "status": "Published"
+      "status": "Published",
+      "category": "Azure DevOps",
+      "salary_currency": "INR",
+      "salary_period": "LPA",
+      "salary_min": "8",
+      "salary_max": "12",
+      "package": "₹8–12 LPA",
+      "openings": 1,
+      "application_deadline": "",
+      "required_skills": [
+        "3+ years experience",
+        "Azure DevOps",
+        "CI/CD",
+        "Git",
+        "YAML",
+        "PowerShell",
+        "Azure CLI",
+        "Terraform",
+        "Infrastructure as Code",
+        "Docker",
+        "Automation"
+      ]
     },
     {
       "id": 6,
@@ -330,7 +392,27 @@
         "Risk Management",
         "Project Reporting"
       ],
-      "status": "Published"
+      "status": "Published",
+      "category": "Scrum / Agile",
+      "salary_currency": "INR",
+      "salary_period": "LPA",
+      "salary_min": "8",
+      "salary_max": "12",
+      "package": "₹8–12 LPA",
+      "openings": 1,
+      "application_deadline": "",
+      "required_skills": [
+        "5+ years experience",
+        "Scrum",
+        "Agile",
+        "Azure Project Delivery",
+        "Jira",
+        "Azure Boards",
+        "Sprint Planning",
+        "Stakeholder Management",
+        "Risk Management",
+        "Project Reporting"
+      ]
     },
     {
       "id": 7,
@@ -372,7 +454,30 @@
         "Data Transformation",
         "Data Modeling"
       ],
-      "status": "Published"
+      "status": "Published",
+      "category": "Azure Data",
+      "salary_currency": "INR",
+      "salary_period": "LPA",
+      "salary_min": "8",
+      "salary_max": "13",
+      "package": "₹8–13 LPA",
+      "openings": 1,
+      "application_deadline": "",
+      "required_skills": [
+        "4+ years of relevant experience",
+        "Microsoft Azure",
+        "Azure Data Factory",
+        "Azure SQL",
+        "SQL",
+        "Python",
+        "ETL / ELT",
+        "Data Pipelines",
+        "Data Integration",
+        "Azure Storage",
+        "Azure Data Lake",
+        "Data Transformation",
+        "Data Modeling"
+      ]
     },
     {
       "id": 8,
@@ -407,7 +512,26 @@
         "Stakeholder Management",
         "Recruitment Analytics"
       ],
-      "status": "Published"
+      "status": "Published",
+      "category": "HR & Recruitment",
+      "salary_currency": "INR",
+      "salary_period": "LPA",
+      "salary_min": "7",
+      "salary_max": "10",
+      "package": "₹7–10 LPA",
+      "openings": 1,
+      "application_deadline": "",
+      "required_skills": [
+        "IT Recruitment",
+        "Technical Recruitment",
+        "Candidate Sourcing",
+        "LinkedIn",
+        "Job Portals",
+        "Resume Screening",
+        "Interview Coordination",
+        "Stakeholder Management",
+        "Recruitment Analytics"
+      ]
     },
     {
       "id": 9,
@@ -441,7 +565,26 @@
         "KPI Reporting",
         "Data Visualization"
       ],
-      "status": "Published"
+      "status": "Published",
+      "category": "Power BI",
+      "salary_currency": "INR",
+      "salary_period": "LPA",
+      "salary_min": "7",
+      "salary_max": "11",
+      "package": "₹7–11 LPA",
+      "openings": 1,
+      "application_deadline": "",
+      "required_skills": [
+        "Power BI",
+        "DAX",
+        "Power Query",
+        "SQL",
+        "Data Modeling",
+        "Dashboard Development",
+        "Excel",
+        "KPI Reporting",
+        "Data Visualization"
+      ]
     },
     {
       "id": 10,
@@ -480,7 +623,28 @@
         "Agile",
         "Stakeholder Management"
       ],
-      "status": "Published"
+      "status": "Published",
+      "category": "Business Analysis",
+      "salary_currency": "INR",
+      "salary_period": "LPA",
+      "salary_min": "7",
+      "salary_max": "12",
+      "package": "₹7–12 LPA",
+      "openings": 1,
+      "application_deadline": "",
+      "required_skills": [
+        "Business Analysis",
+        "Requirements Gathering",
+        "BRD",
+        "FRD",
+        "User Stories",
+        "Process Mapping",
+        "SQL",
+        "Excel",
+        "Power BI",
+        "Agile",
+        "Stakeholder Management"
+      ]
     }
   ],
   "applications": [

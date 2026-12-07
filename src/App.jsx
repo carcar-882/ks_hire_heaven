@@ -2,6 +2,7 @@ import { AboutSection } from './components/AboutSection';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import About from './pages/About';
 import Careers from './pages/Careers';
+import JobDetails from './pages/JobDetails';
 import { AdminLayout } from './admin/layouts/AdminLayout';
 import Login from './admin/pages/Login';
 import Dashboard from './admin/pages/Dashboard';
@@ -68,6 +69,8 @@ export default function App() {
       />
       <Route path="/about" element={<About />} />
       <Route path="/careers" element={<Careers />} />
+      <Route path="/careers/:jobId" element={<JobDetails />} />
+      <Route path="/jobs/:jobId" element={<JobDetails />} />
       <Route path="/contact" element={<Navigate to="/about#contact" replace />} />
       
       {/* Admin Routes */}

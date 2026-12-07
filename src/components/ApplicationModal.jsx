@@ -110,26 +110,35 @@ export default function ApplicationModal({ isOpen, onClose, initialRole, jobId }
   const [applicationId, setApplicationId] = useState('');
   const [applicationNumber, setApplicationNumber] = useState('');
 
+  const readFileAsDataUrl = (file) =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error('Failed to read resume file.'));
+      reader.readAsDataURL(file);
+    });
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!validateForm()) return;
-    
+
     setSubmitState('submitting');
     setDbErrorMsg('');
-    
+
     try {
       let resume_url = null;
-      let resume_name = resume ? resume.name : null;
-      
+      let resume_data = null;
+      const resume_name = resume ? resume.name : null;
+
       if (resume && hasCustomSupabase()) {
         try {
           const fileExt = resume.name.split('.').pop();
           const fileName = `${Date.now()}_${Math.random().toString(36).substring(7)}.${fileExt}`;
-          
+
           const { error: uploadError } = await supabase.storage
             .from('resumes')
             .upload(fileName, resume);
-            
+
           if (!uploadError) {
             const { data: { publicUrl } } = supabase.storage.from('resumes').getPublicUrl(fileName);
             resume_url = publicUrl;
@@ -139,85 +148,66 @@ export default function ApplicationModal({ isOpen, onClose, initialRole, jobId }
         }
       }
 
+      if (resume && !resume_url && resume.size <= 2.5 * 1024 * 1024) {
+        try {
+          resume_data = await readFileAsDataUrl(resume);
+        } catch {}
+      }
+
       const generatedAppNumber = 'KSHH-' + Math.floor(100000 + Math.random() * 900000);
 
       const payload = {
-        name: formData.name,
-        phone: formData.phone,
-        email: formData.email,
-        role: formData.role,
-        experience: formData.experience,
-        location: formData.location,
-        currentctc: formData.currentCTC,
-        expectedctc: formData.expectedCTC,
-        noticeperiod: formData.noticePeriod,
-        message: formData.message,
+        name: formData.name.trim(),
+        phone: formData.phone.trim(),
+        email: formData.email.trim(),
+        role: formData.role.trim(),
+        experience: formData.experience.trim(),
+        location: formData.location.trim(),
+        currentctc: formData.currentCTC.trim(),
+        expectedctc: formData.expectedCTC.trim(),
+        noticeperiod: formData.noticePeriod.trim(),
+        message: formData.message.trim(),
         job_id: jobId === 'general-application' ? null : jobId,
         status: 'New',
         application_number: generatedAppNumber,
-        resume_url: resume_url,
-        resume_name: resume_name,
+        resume_url,
+        resume_name,
+        resume_data,
         created_at: new Date().toISOString()
       };
 
-      let savedSuccess = false;
-      let finalAppId = 'app_' + Date.now();
-      let finalAppNumber = generatedAppNumber;
+      const res = await fetch('/api/applications', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
 
-      // 1. Post to live backend API (/api/applications)
-      try {
-        const res = await fetch('/api/applications', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        if (res.ok) {
-          const savedData = await res.json();
-          if (savedData && savedData.id) {
-            finalAppId = savedData.id;
-            if (savedData.application_number) finalAppNumber = savedData.application_number;
-            savedSuccess = true;
-          }
-        }
-      } catch (apiErr) {
-        console.warn('API /api/applications error:', apiErr);
+      const savedData = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setDbErrorMsg(
+          savedData.error ||
+          'Unable to submit your application right now. Please try again later or email kshh@kshireheaven.in.'
+        );
+        setSubmitState('error');
+        return;
       }
 
-      // 2. Dual-save to Supabase if configured with active credentials
+      const finalAppId = savedData.id || 'app_' + Date.now();
+      const finalAppNumber = savedData.application_number || generatedAppNumber;
+
       if (hasCustomSupabase()) {
         try {
-          const { data, error } = await supabase
-            .from('applications')
-            .insert([payload])
-            .select()
-            .single();
-          if (!error && data) {
-            finalAppId = data.id || finalAppId;
-            finalAppNumber = data.application_number || finalAppNumber;
-            savedSuccess = true;
-          }
-        } catch (e) {}
+          const { resume_data: _omitted, ...supabasePayload } = payload;
+          await supabase.from('applications').insert([supabasePayload]);
+        } catch {}
       }
 
-      // 3. Fallback to localStorage backup
-      try {
-        const prev = JSON.parse(localStorage.getItem('hireheaven_local_applications') || '[]');
-        prev.unshift({ ...payload, id: finalAppId, application_number: finalAppNumber });
-        localStorage.setItem('hireheaven_local_applications', JSON.stringify(prev));
-        savedSuccess = true;
-      } catch (e) {}
-
-      if (savedSuccess) {
-        setApplicationId(finalAppId);
-        setApplicationNumber(finalAppNumber);
-        setSubmitState('success');
-      } else {
-        setDbErrorMsg('Unable to record application. Please email your resume to kshh@kshireheaven.in.');
-        setSubmitState('error');
-      }
-    } catch(err) {
+      setApplicationId(finalAppId);
+      setApplicationNumber(finalAppNumber);
+      setSubmitState('success');
+    } catch (err) {
       console.warn('Submission notice:', err);
-      setDbErrorMsg('An error occurred while submitting. Please try again or email kshh@kshireheaven.in.');
+      setDbErrorMsg('Network error occurred while submitting. Please try again or email kshh@kshireheaven.in.');
       setSubmitState('error');
     }
   };

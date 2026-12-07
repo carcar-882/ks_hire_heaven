@@ -1,16 +1,43 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { supabase, hasCustomSupabase } from '../../lib/supabase';
-import { jobs as staticJobs } from '../../data/jobs';
 import { notifyJobsUpdated, subscribeToJobsUpdates } from '../../services/jobsSync';
+import { normalizeJobRecord } from '../../utils/jobUtils';
 
 const AdminContext = createContext();
 
 export const useAdmin = () => useContext(AdminContext);
 
+const AUTH_FLAG_KEY = 'hireheaven_admin_auth';
+const AUTH_TOKEN_KEY = 'hireheaven_admin_token';
+const AUTH_USER_KEY = 'hireheaven_admin_user';
+
 export const AdminProvider = ({ children }) => {
-  const [isAuthenticated, setIsAuthenticated] = useState(() => {
-    return localStorage.getItem('hireheaven_admin_auth') === 'true';
+  const [token, setToken] = useState(() => {
+    try {
+      return localStorage.getItem(AUTH_TOKEN_KEY) || '';
+    } catch {
+      return '';
+    }
   });
+  const [isAuthenticated, setIsAuthenticated] = useState(() => {
+    try {
+      return (
+        localStorage.getItem(AUTH_FLAG_KEY) === 'true' &&
+        Boolean(localStorage.getItem(AUTH_TOKEN_KEY))
+      );
+    } catch {
+      return false;
+    }
+  });
+  const [adminUser, setAdminUser] = useState(() => {
+    try {
+      const raw = localStorage.getItem(AUTH_USER_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
+
   const [applications, setApplications] = useState([]);
   const [jobs, setJobs] = useState([]);
   const [recruiters, setRecruiters] = useState([]);
@@ -18,105 +45,108 @@ export const AdminProvider = ({ children }) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
-  const normalizeJob = (job, idx = 0) => {
-    return {
-      ...job,
-      id: job.id || job.job_id || `job-${idx + 1}`,
-      job_id: job.job_id || job.id || `job-${idx + 1}`,
-      title: job.title || 'Untitled Role',
-      department: job.department || job.category || 'Engineering',
-      location: job.location || 'Hyderabad',
-      employment_type: job.employment_type || 'Full Time',
-      experience: job.experience || 'Experienced',
-      salary_currency: job.salary_currency || 'INR',
-      salary_period: job.salary_period || 'LPA',
-      salary_min: job.salary_min || job.package?.match(/\d+(?:\.\d+)?/)?.[0] || '3.5',
-      salary_max: job.salary_max || job.package?.match(/\d+(?:\.\d+)?–(\d+(?:\.\d+)?)/)?.[1] || '4',
-      status: job.status || 'Published',
-      responsibilities: Array.isArray(job.responsibilities) ? job.responsibilities : [],
-      required_skills: Array.isArray(job.required_skills)
-        ? job.required_skills
-        : Array.isArray(job.requiredSkills)
-          ? job.requiredSkills
-          : Array.isArray(job.technologies)
-            ? job.technologies
-            : []
-    };
-  };
+  const getAuthHeaders = useCallback(
+    (extra = {}) => {
+      const currentToken = token || (typeof localStorage !== 'undefined' ? localStorage.getItem(AUTH_TOKEN_KEY) : '');
+      return {
+        ...extra,
+        ...(currentToken ? { Authorization: `Bearer ${currentToken}` } : {})
+      };
+    },
+    [token]
+  );
 
-  const getInitialFallbackJobs = () => {
+  const logout = useCallback(() => {
     try {
-      const stored = localStorage.getItem('hireheaven_admin_jobs');
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed.map(normalizeJob);
-      }
-    } catch (e) {}
+      localStorage.removeItem(AUTH_FLAG_KEY);
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+      localStorage.removeItem(AUTH_USER_KEY);
+    } catch {}
+    setToken('');
+    setAdminUser(null);
+    setIsAuthenticated(false);
+  }, []);
 
-    return staticJobs.map(normalizeJob);
+  const login = async (email, password) => {
+    // Support legacy parameterless call only if token already exists; otherwise authenticate via backend
+    if (!email && !password) {
+      return { success: false, error: 'Email and password are required.' };
+    }
+
+    try {
+      const res = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password })
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.token) {
+        return { success: false, error: data.error || 'Invalid email or password.' };
+      }
+
+      try {
+        localStorage.setItem(AUTH_FLAG_KEY, 'true');
+        localStorage.setItem(AUTH_TOKEN_KEY, data.token);
+        if (data.user) {
+          localStorage.setItem(AUTH_USER_KEY, JSON.stringify(data.user));
+        }
+      } catch {}
+
+      setToken(data.token);
+      setAdminUser(data.user || { email });
+      setIsAuthenticated(true);
+      return { success: true, user: data.user };
+    } catch (err) {
+      return { success: false, error: err?.message || 'Unable to reach authentication server.' };
+    }
   };
 
   const fetchData = useCallback(async () => {
+    if (!isAuthenticated) return;
     try {
       setLoading(true);
       let loadedJobs = [];
       let loadedApps = [];
+      let jobsApiSucceeded = false;
 
-      // 1. Fetch from live /api/jobs database endpoint
-      try {
-        const res = await fetch(`/api/jobs?t=${Date.now()}`, {
-          cache: 'no-store',
-          headers: { 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' }
-        });
-        if (res.ok) {
-          const apiJobs = await res.json();
-          if (Array.isArray(apiJobs) && apiJobs.length > 0) {
-            loadedJobs = apiJobs.map(normalizeJob);
-            try {
-              localStorage.setItem('hireheaven_admin_jobs', JSON.stringify(loadedJobs));
-            } catch (e) {}
-          }
-        }
-      } catch (err) {
-        console.warn('API /api/jobs fetch error, trying secondary source:', err);
+      // 1. Fetch ALL jobs (Published, Draft, Closed, Archived) from unified /api/jobs?scope=admin
+      const jobsRes = await fetch(`/api/jobs?scope=admin&t=${Date.now()}`, {
+        cache: 'no-store',
+        headers: getAuthHeaders({ 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' })
+      });
+
+      if (jobsRes.status === 401) {
+        logout();
+        return;
       }
 
-      // 2. Try Supabase if an active production instance is configured
-      if (loadedJobs.length === 0 && hasCustomSupabase()) {
-        try {
-          const { data: jobsData, error: jobsError } = await supabase
-            .from('jobs')
-            .select('*');
-          if (!jobsError && jobsData && jobsData.length > 0) {
-            loadedJobs = jobsData.map(normalizeJob);
-            try {
-              localStorage.setItem('hireheaven_admin_jobs', JSON.stringify(loadedJobs));
-            } catch (e) {}
-          }
-        } catch (e) {
-          console.warn('Jobs remote fetch error:', e);
-        }
+      if (!jobsRes.ok) {
+        throw new Error(`Failed to fetch jobs (status ${jobsRes.status})`);
       }
 
-      // 3. Fallback to localStorage or static seed
-      if (loadedJobs.length === 0) {
-        loadedJobs = getInitialFallbackJobs();
+      const apiJobs = await jobsRes.json();
+      if (Array.isArray(apiJobs)) {
+        loadedJobs = apiJobs.map(normalizeJobRecord);
+        jobsApiSucceeded = true;
       }
 
-      // 4. Fetch Applications from /api/applications
-      try {
-        const res = await fetch(`/api/applications?t=${Date.now()}`, {
-          cache: 'no-store',
-          headers: { 'Cache-Control': 'no-cache' }
-        });
-        if (res.ok) {
-          const apiApps = await res.json();
-          if (Array.isArray(apiApps)) {
-            loadedApps = apiApps;
-          }
+      // 2. Fetch Applications from /api/applications
+      const appsRes = await fetch(`/api/applications?t=${Date.now()}`, {
+        cache: 'no-store',
+        headers: getAuthHeaders({ 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' })
+      });
+
+      if (appsRes.status === 401) {
+        logout();
+        return;
+      }
+
+      if (appsRes.ok) {
+        const apiApps = await appsRes.json();
+        if (Array.isArray(apiApps)) {
+          loadedApps = apiApps;
         }
-      } catch (err) {
-        console.warn('API /api/applications fetch error:', err);
       }
 
       if (loadedApps.length === 0 && hasCustomSupabase()) {
@@ -132,30 +162,20 @@ export const AdminProvider = ({ children }) => {
         }
       }
 
-      // Merge local applications fallback
-      try {
-        const localApps = JSON.parse(localStorage.getItem('hireheaven_local_applications') || '[]');
-        if (Array.isArray(localApps) && localApps.length > 0) {
-          const appIds = new Set(loadedApps.map(a => a.id));
-          localApps.forEach(la => {
-            if (!appIds.has(la.id)) loadedApps.unshift(la);
-          });
-        }
-      } catch (e) {}
-
-      const formattedApps = loadedApps.map(app => ({
+      const formattedApps = loadedApps.map((app) => ({
         ...app,
-        currentCTC: app.currentctc || app.currentCTC,
-        expectedCTC: app.expectedctc || app.expectedCTC,
-        noticePeriod: app.noticeperiod || app.noticePeriod,
+        currentCTC: app.currentctc || app.currentCTC || '',
+        expectedCTC: app.expectedctc || app.expectedCTC || '',
+        noticePeriod: app.noticeperiod || app.noticePeriod || '',
+        resumeName: app.resume_name || app.resumeName || app.resume?.name || '',
         dateApplied: app.created_at || app.dateApplied
       }));
 
-      // Fetch recruiters and interviews
+      // 3. Fetch recruiters and interviews
       try {
         const [recsRes, intRes] = await Promise.all([
-          fetch(`/api/recruiters?t=${Date.now()}`).catch(() => null),
-          fetch(`/api/interviews?t=${Date.now()}`).catch(() => null)
+          fetch(`/api/recruiters?t=${Date.now()}`, { headers: getAuthHeaders() }).catch(() => null),
+          fetch(`/api/interviews?t=${Date.now()}`, { headers: getAuthHeaders() }).catch(() => null)
         ]);
         if (recsRes && recsRes.ok) {
           const recs = await recsRes.json();
@@ -167,234 +187,216 @@ export const AdminProvider = ({ children }) => {
         }
       } catch (e) {}
 
-      setJobs(loadedJobs);
+      if (jobsApiSucceeded) {
+        setJobs(loadedJobs);
+      }
       setApplications(formattedApps);
       setError(null);
     } catch (err) {
-      console.error("Failed to fetch admin data", err);
-      setError("Failed to load dashboard data from database.");
-      setJobs(getInitialFallbackJobs());
+      console.error('Failed to fetch admin data', err);
+      setError(err?.message || 'Failed to load dashboard data from database.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isAuthenticated, getAuthHeaders, logout]);
 
   useEffect(() => {
     if (isAuthenticated) {
       fetchData();
+    } else {
+      setLoading(false);
     }
   }, [isAuthenticated, fetchData]);
 
   // Subscribe to real-time sync across tabs and windows
   useEffect(() => {
+    if (!isAuthenticated) return;
     const unsubscribe = subscribeToJobsUpdates(() => {
       fetchData();
     });
     return unsubscribe;
-  }, [fetchData]);
-
-  const login = () => {
-    localStorage.setItem('hireheaven_admin_auth', 'true');
-    setIsAuthenticated(true);
-  };
-
-  const logout = () => {
-    localStorage.removeItem('hireheaven_admin_auth');
-    setIsAuthenticated(false);
-  };
+  }, [isAuthenticated, fetchData]);
 
   const kpis = [
     { label: 'Total Applications', value: applications.length.toString(), trend: '+5%', trendType: 'positive', icon: 'Users' },
-    { label: 'New Applications', value: applications.filter(a => a.status === 'New').length.toString(), trend: '+2%', trendType: 'positive', icon: 'FileText' },
-    { label: 'Shortlisted', value: applications.filter(a => a.status === 'Shortlisted').length.toString(), trend: '-1%', trendType: 'neutral', icon: 'UserCheck' },
-    { label: 'Active Jobs', value: jobs.filter(j => j.status === 'Published' && !j.archived_at).length.toString(), trend: '+1', trendType: 'positive', icon: 'Calendar' }
+    { label: 'New Applications', value: applications.filter((a) => !a.status || a.status === 'New').length.toString(), trend: '+2%', trendType: 'positive', icon: 'FileText' },
+    { label: 'Shortlisted', value: applications.filter((a) => a.status === 'Shortlisted').length.toString(), trend: '-1%', trendType: 'neutral', icon: 'UserCheck' },
+    { label: 'Active Jobs', value: jobs.filter((j) => j.status === 'Published' && !j.archived_at).length.toString(), trend: '+1', trendType: 'positive', icon: 'Calendar' }
   ];
 
   const updateApplicationStatus = async (id, newStatus) => {
-    setApplications(prev => prev.map(app =>
-      app.id === id ? { ...app, status: newStatus } : app
-    ));
-
     try {
-      const localApps = JSON.parse(localStorage.getItem('hireheaven_local_applications') || '[]');
-      const updatedLocal = localApps.map(a => a.id === id ? { ...a, status: newStatus } : a);
-      localStorage.setItem('hireheaven_local_applications', JSON.stringify(updatedLocal));
-    } catch (e) {}
-
-    try {
-      await fetch(`/api/applications/${id}`, {
+      const res = await fetch(`/api/applications/${encodeURIComponent(id)}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ status: newStatus })
       });
-    } catch (e) {}
 
-    if (hasCustomSupabase()) {
-      try {
-        await supabase
-          .from('applications')
-          .update({ status: newStatus })
-          .eq('id', id);
-      } catch (err) {
-        console.warn("Failed to update status in Supabase:", err);
+      if (res.status === 401) {
+        logout();
+        return { success: false, error: 'Session expired. Please sign in again.' };
       }
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        return { success: false, error: errJson.error || 'Failed to update status.' };
+      }
+
+      setApplications((prev) =>
+        prev.map((app) => (app.id === id ? { ...app, status: newStatus } : app))
+      );
+
+      if (hasCustomSupabase()) {
+        try {
+          await supabase.from('applications').update({ status: newStatus }).eq('id', id);
+        } catch (err) {
+          console.warn('Failed to update status in Supabase:', err);
+        }
+      }
+
+      return { success: true };
+    } catch (err) {
+      return { success: false, error: err?.message || 'Network error updating status.' };
     }
   };
 
   const addJob = async (job) => {
-    const newJobItem = normalizeJob({
+    const payload = normalizeJobRecord({
       ...job,
-      id: job.id || `job_${Date.now()}`,
-      created_at: new Date().toISOString()
-    });
-
-    let savedJob = newJobItem;
-
-    // 1. Save to backend database API (/api/jobs)
-    try {
-      const res = await fetch('/api/jobs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(newJobItem)
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data && data.id) {
-          savedJob = normalizeJob({ ...newJobItem, ...data });
-        }
-      }
-    } catch (err) {
-      console.warn("API /api/jobs post error:", err);
-    }
-
-    // 2. Save to Supabase if active custom database is configured
-    if (hasCustomSupabase()) {
-      try {
-        const { id, ...jobData } = savedJob;
-        await supabase.from('jobs').insert([jobData]);
-      } catch (err) {
-        console.warn("Supabase insert notice:", err);
-      }
-    }
-
-    // 3. Update local state and trigger real-time broadcast
-    setJobs(prev => {
-      const updated = [savedJob, ...prev.filter(j => j.id !== savedJob.id && j.job_id !== savedJob.id)];
-      try {
-        localStorage.setItem('hireheaven_admin_jobs', JSON.stringify(updated));
-      } catch (e) {}
-      return updated;
-    });
-
-    notifyJobsUpdated({ action: 'create', id: savedJob.id });
-    return { success: true, data: savedJob };
-  };
-
-  const updateJob = async (id, updatedJob) => {
-    const jobPayload = normalizeJob({
-      ...updatedJob,
-      id: id,
+      created_at: new Date().toISOString(),
       updated_at: new Date().toISOString()
     });
 
-    // 1. Update in backend database API (/api/jobs/:id)
     try {
-      const res = await fetch(`/api/jobs/${id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(jobPayload)
+      const res = await fetch('/api/jobs', {
+        method: 'POST',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload)
       });
+
+      if (res.status === 401) {
+        logout();
+        return { success: false, error: 'Session expired. Please sign in again.' };
+      }
+
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        // Fallback to PATCH if PUT isn't supported for that resource shape
-        await fetch(`/api/jobs/${id}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(jobPayload)
-        });
+        return { success: false, error: data.error || `Failed to save job (status ${res.status})` };
       }
+
+      const savedJob = normalizeJobRecord(data);
+
+      setJobs((prev) => [
+        savedJob,
+        ...prev.filter((j) => String(j.id) !== String(savedJob.id) && String(j.job_id) !== String(savedJob.job_id))
+      ]);
+
+      notifyJobsUpdated({ action: 'create', id: savedJob.id, status: savedJob.status });
+      return { success: true, data: savedJob };
     } catch (err) {
-      console.warn("API /api/jobs put error:", err);
+      return { success: false, error: err?.message || 'Network error creating job.' };
     }
+  };
 
-    // 2. Update in Supabase if configured
-    if (hasCustomSupabase()) {
-      try {
-        const { id: jobId, ...updateData } = jobPayload;
-        await supabase
-          .from('jobs')
-          .update(updateData)
-          .eq('id', id);
-      } catch (err) {
-        console.warn("Supabase update notice:", err);
-      }
-    }
-
-    // 3. Update local state and trigger real-time broadcast
-    setJobs(prev => {
-      const updated = prev.map(job => (job.id === id || job.job_id === id) ? { ...job, ...jobPayload } : job);
-      try {
-        localStorage.setItem('hireheaven_admin_jobs', JSON.stringify(updated));
-      } catch (e) {}
-      return updated;
+  const updateJob = async (id, updatedJob) => {
+    const jobPayload = normalizeJobRecord({
+      ...updatedJob,
+      id,
+      updated_at: new Date().toISOString()
     });
 
-    notifyJobsUpdated({ action: 'update', id: id });
-    return { success: true };
+    try {
+      const targetId = encodeURIComponent(String(id));
+      const res = await fetch(`/api/jobs/${targetId}`, {
+        method: 'PUT',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(jobPayload)
+      });
+
+      if (res.status === 401) {
+        logout();
+        return { success: false, error: 'Session expired. Please sign in again.' };
+      }
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { success: false, error: data.error || `Failed to update job (status ${res.status})` };
+      }
+
+      const savedJob = normalizeJobRecord(data);
+
+      setJobs((prev) =>
+        prev.map((job) =>
+          String(job.id) === String(id) || String(job.job_id) === String(id) ? savedJob : job
+        )
+      );
+
+      notifyJobsUpdated({ action: 'update', id: savedJob.id, status: savedJob.status });
+      return { success: true, data: savedJob };
+    } catch (err) {
+      return { success: false, error: err?.message || 'Network error updating job.' };
+    }
+  };
+
+  const setJobStatus = async (job, nextStatus) => {
+    const cleanJob = { ...job };
+    if (nextStatus !== 'Archived') {
+      cleanJob.archived_at = null;
+    }
+    return updateJob(job.id, { ...cleanJob, status: nextStatus });
   };
 
   const deleteJob = async (id) => {
-    // 1. Delete from backend database API (/api/jobs/:id)
     try {
-      await fetch(`/api/jobs/${id}`, {
-        method: 'DELETE'
+      const res = await fetch(`/api/jobs/${encodeURIComponent(String(id))}`, {
+        method: 'DELETE',
+        headers: getAuthHeaders()
       });
-    } catch (err) {
-      console.warn("API /api/jobs delete error:", err);
-    }
 
-    // 2. Delete from Supabase if configured
-    if (hasCustomSupabase()) {
-      try {
-        await supabase
-          .from('jobs')
-          .delete()
-          .eq('id', id);
-      } catch (err) {
-        console.warn("Supabase delete notice:", err);
+      if (res.status === 401) {
+        logout();
+        return { success: false, error: 'Session expired. Please sign in again.' };
       }
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { success: false, error: data.error || `Failed to delete job (status ${res.status})` };
+      }
+
+      setJobs((prev) =>
+        prev.filter((job) => String(job.id) !== String(id) && String(job.job_id) !== String(id))
+      );
+
+      notifyJobsUpdated({ action: 'delete', id });
+      return { success: true };
+    } catch (err) {
+      return { success: false, error: err?.message || 'Network error deleting job.' };
     }
-
-    // 3. Update local state and trigger real-time broadcast
-    setJobs(prev => {
-      const updated = prev.filter(job => job.id !== id && job.job_id !== id);
-      try {
-        localStorage.setItem('hireheaven_admin_jobs', JSON.stringify(updated));
-      } catch (e) {}
-      return updated;
-    });
-
-    notifyJobsUpdated({ action: 'delete', id: id });
-    return { success: true };
   };
 
   return (
-    <AdminContext.Provider value={{
-      isAuthenticated,
-      login,
-      logout,
-      applications,
-      jobs,
-      recruiters,
-      interviews,
-      kpis,
-      loading,
-      error,
-      updateApplicationStatus,
-      addJob,
-      updateJob,
-      deleteJob,
-      refreshData: fetchData
-    }}>
+    <AdminContext.Provider
+      value={{
+        isAuthenticated,
+        adminUser,
+        token,
+        login,
+        logout,
+        applications,
+        jobs,
+        recruiters,
+        interviews,
+        kpis,
+        loading,
+        error,
+        updateApplicationStatus,
+        addJob,
+        updateJob,
+        setJobStatus,
+        deleteJob,
+        getAuthHeaders,
+        refreshData: fetchData
+      }}
+    >
       {children}
     </AdminContext.Provider>
   );

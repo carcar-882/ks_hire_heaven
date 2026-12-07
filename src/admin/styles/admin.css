@@ -368,6 +368,10 @@ body.admin-body {
 .status-interview { background-color: #F3E5F5; color: #7B1FA2; }
 .status-selected { background-color: #E8F5E9; color: #22A06B; }
 .status-rejected { background-color: #FFEBEE; color: #D32F2F; }
+.status-published { background-color: #E8F5E9; color: #1B5E20; }
+.status-draft { background-color: #FFF3E0; color: #B45309; }
+.status-closed { background-color: #FFEBEE; color: #D32F2F; }
+.status-archived { background-color: #F1F5F9; color: #475569; }
 
 /* Buttons */
 .btn-primary {
@@ -420,3 +424,47 @@ body.admin-body {
 
 .sidebar-count { background-color: var(--primary-purple); color: white; padding: 2px 8px; border-radius: 12px; font-size: 0.75rem; font-weight: 600; }
 .admin-nav-link.active .sidebar-count { background-color: white; color: var(--primary-purple); }
+
+@media (max-width: 900px) {
+  .admin-layout {
+    flex-direction: column;
+    height: auto;
+    min-height: 100vh;
+    overflow: visible;
+  }
+
+  .admin-sidebar {
+    width: 100%;
+    border-right: none;
+    border-bottom: 1px solid var(--border-color);
+  }
+
+  .admin-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 12px 16px;
+  }
+
+  .admin-nav-group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 0;
+  }
+
+  .admin-nav-group-title {
+    display: none;
+  }
+
+  .admin-header {
+    padding: 12px 16px;
+    height: auto;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+
+  .admin-content {
+    padding: 16px;
+  }
+}

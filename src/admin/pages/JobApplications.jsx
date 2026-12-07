@@ -6,7 +6,7 @@ import '../styles/admin.css';
 const PIPELINE_STAGES = ['New', 'Pipeline', 'Shortlisted', 'Interview', 'Selected', 'Rejected'];
 
 const JobApplications = ({ title = "Applications", statusFilters = ['New', 'Pipeline'] }) => {
-  const { applications, updateApplicationStatus } = useAdmin();
+  const { applications, updateApplicationStatus, getAuthHeaders } = useAdmin();
   const [searchTerm, setSearchTerm] = useState('');
   const [viewMode, setViewMode] = useState('table'); // 'table' or 'pipeline'
   const [selectedApp, setSelectedApp] = useState(null);
@@ -14,38 +14,103 @@ const JobApplications = ({ title = "Applications", statusFilters = ['New', 'Pipe
   const filteredApps = applications.filter(app => {
     const appStatus = app.status || 'New';
     const matchesStatus = statusFilters.includes(appStatus);
-    const matchesSearch = (app.name || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
-                          (app.role || '').toLowerCase().includes(searchTerm.toLowerCase());
+    const q = searchTerm.toLowerCase();
+    const matchesSearch = (app.name || '').toLowerCase().includes(q) ||
+                          (app.role || '').toLowerCase().includes(q) ||
+                          (app.application_number || '').toLowerCase().includes(q);
     return matchesStatus && matchesSearch;
   });
+
+  const handleExportAllCSV = () => {
+    const headers = ['Application ID', 'Name', 'Email', 'Phone', 'Role', 'Experience', 'Location', 'Status', 'Applied Date'];
+    const rows = filteredApps.map(app => [
+      app.application_number || 'Pending',
+      app.name || '',
+      app.email || '',
+      app.phone || '',
+      app.role || '',
+      app.experience || '',
+      app.location || '',
+      app.status || 'New',
+      app.dateApplied ? new Date(app.dateApplied).toISOString().slice(0, 10) : ''
+    ]);
+    const csvContent = [headers, ...rows]
+      .map(row => row.map(c => `"${String(c).replace(/"/g, '""')}"`).join(','))
+      .join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${title.replace(/\s+/g, '_')}_Applications.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
 
   const handleExportCSV = () => {
     if (!selectedApp) return;
     const headers = ['Field', 'Value'];
     const rows = [
-      ['Name', selectedApp.name],
-      ['Email', selectedApp.email],
-      ['Phone', selectedApp.phone],
-      ['Role', selectedApp.role],
-      ['Experience', selectedApp.experience],
-      ['Location', selectedApp.location],
-      ['Current CTC', selectedApp.currentCTC],
-      ['Expected CTC', selectedApp.expectedCTC],
-      ['Notice Period', selectedApp.noticePeriod],
+      ['Application ID', selectedApp.application_number || 'Pending'],
+      ['Name', selectedApp.name || ''],
+      ['Email', selectedApp.email || ''],
+      ['Phone', selectedApp.phone || ''],
+      ['Role', selectedApp.role || ''],
+      ['Experience', selectedApp.experience || ''],
+      ['Location', selectedApp.location || ''],
+      ['Current CTC', selectedApp.currentCTC || ''],
+      ['Expected CTC', selectedApp.expectedCTC || ''],
+      ['Notice Period', selectedApp.noticePeriod || ''],
       ['Message', (selectedApp.message || '').replace(/\n/g, ' ')]
     ];
-    
-    let csvContent = "data:text/csv;charset=utf-8," 
-      + headers.join(",") + "\n"
-      + rows.map(e => `"${e[0]}","${e[1]}"`).join("\n");
-      
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
-    link.setAttribute("download", `${selectedApp.name.replace(/\s+/g, '_')}_Application.csv`);
+
+    const csvContent = [headers, ...rows]
+      .map(row => row.map(c => `"${String(c).replace(/"/g, '""')}"`).join(','))
+      .join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${(selectedApp.name || 'Candidate').replace(/\s+/g, '_')}_Application.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadResume = async (app) => {
+    if (app.resume_url) {
+      window.open(app.resume_url, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    if (app.resume_data && app.resume_data.startsWith('data:')) {
+      const link = document.createElement('a');
+      link.href = app.resume_data;
+      link.download = app.resume_name || app.resumeName || 'resume.pdf';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      return;
+    }
+    try {
+      const res = await fetch(`/api/applications/${encodeURIComponent(app.id)}/resume`, {
+        headers: getAuthHeaders()
+      });
+      if (res.ok) {
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = app.resume_name || app.resumeName || 'resume.pdf';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
+        return;
+      }
+    } catch {}
+    alert('No downloadable resume file was stored for this candidate.');
   };
 
   const handleExportPDF = () => {
@@ -78,7 +143,7 @@ const JobApplications = ({ title = "Applications", statusFilters = ['New', 'Pipe
               <LayoutGrid size={18} />
             </button>
           </div>
-          <button className="btn-secondary">
+          <button className="btn-secondary" onClick={handleExportAllCSV}>
             <Download size={16} /> Export All
           </button>
         </div>
@@ -299,18 +364,12 @@ const JobApplications = ({ title = "Applications", statusFilters = ['New', 'Pipe
                 <FileText size={32} color="var(--primary-purple)" />
                 <div style={{flex: 1}}>
                   <p style={{margin: 0, fontWeight: 600}}>
-                    {selectedApp.resume?.name || selectedApp.resumeName || 'Resume.pdf'}
+                    {selectedApp.resume?.name || selectedApp.resumeName || selectedApp.resume_name || 'Resume.pdf'}
                   </p>
                   <p style={{margin: '4px 0 0 0', fontSize: '0.875rem', color: 'var(--text-muted)'}}>Uploaded with application</p>
                 </div>
                 <div className="no-print">
-                  <button className="btn-secondary" onClick={() => {
-                    if (selectedApp.resume_url) {
-                      window.open(selectedApp.resume_url, '_blank');
-                    } else {
-                      alert('No resume file was found for this candidate.');
-                    }
-                  }}>
+                  <button className="btn-secondary" onClick={() => handleDownloadResume(selectedApp)}>
                     <Download size={16} /> Download
                   </button>
                 </div>

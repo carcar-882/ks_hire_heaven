@@ -25,6 +25,18 @@ export default defineConfig({
     host: '0.0.0.0',
     port: 4173
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor-react': ['react', 'react-dom', 'react-router-dom'],
+          'vendor-motion': ['framer-motion'],
+          'vendor-supabase': ['@supabase/supabase-js'],
+          'vendor-icons': ['lucide-react']
+        }
+      }
+    }
+  },
   test: {
     environment: 'jsdom',
     globals: true
