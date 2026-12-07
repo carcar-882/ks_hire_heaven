@@ -1,5 +1,4 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { supabase, hasCustomSupabase } from '../../lib/supabase';
 import { notifyJobsUpdated, subscribeToJobsUpdates } from '../../services/jobsSync';
 import { normalizeJobRecord, mergeJobUpdate, normalizeJobStatus } from '../../utils/jobUtils';
 
@@ -111,6 +110,15 @@ export const AdminProvider = ({ children }) => {
       let loadedApps = [];
       let jobsApiSucceeded = false;
 
+      // Fetch storage health status first so configuration errors surface clearly
+      try {
+        const healthRes = await fetch(`/api/health?t=${Date.now()}`, { cache: 'no-store' }).catch(() => null);
+        if (healthRes && healthRes.ok) {
+          const health = await healthRes.json();
+          setStorageHealth(health);
+        }
+      } catch (e) {}
+
       // 1. Fetch ALL jobs (Published, Draft, Closed, Archived) from unified /api/jobs?scope=admin
       const jobsRes = await fetch(`/api/jobs?scope=admin&t=${Date.now()}`, {
         cache: 'no-store',
@@ -123,12 +131,13 @@ export const AdminProvider = ({ children }) => {
       }
 
       if (!jobsRes.ok) {
-        throw new Error(`Failed to fetch jobs (status ${jobsRes.status})`);
+        const errBody = await jobsRes.json().catch(() => ({}));
+        throw new Error(errBody.error || `Failed to fetch jobs (status ${jobsRes.status})`);
       }
 
       const apiJobs = await jobsRes.json();
       if (Array.isArray(apiJobs)) {
-        loadedJobs = apiJobs.map(normalizeJobRecord);
+        loadedJobs = apiJobs.map((j, i) => normalizeJobRecord(j, i));
         jobsApiSucceeded = true;
       }
 
@@ -150,19 +159,6 @@ export const AdminProvider = ({ children }) => {
         }
       }
 
-      if (loadedApps.length === 0 && hasCustomSupabase()) {
-        try {
-          const { data: appsData, error: appsError } = await supabase
-            .from('applications')
-            .select('*');
-          if (!appsError && appsData) {
-            loadedApps = appsData;
-          }
-        } catch (e) {
-          console.warn('Applications remote fetch error:', e);
-        }
-      }
-
       const formattedApps = loadedApps.map((app) => ({
         ...app,
         currentCTC: app.currentctc || app.currentCTC || '',
@@ -172,12 +168,11 @@ export const AdminProvider = ({ children }) => {
         dateApplied: app.created_at || app.dateApplied
       }));
 
-      // 3. Fetch recruiters, interviews, and storage health
+      // 3. Fetch recruiters and interviews
       try {
-        const [recsRes, intRes, healthRes] = await Promise.all([
+        const [recsRes, intRes] = await Promise.all([
           fetch(`/api/recruiters?t=${Date.now()}`, { headers: getAuthHeaders() }).catch(() => null),
-          fetch(`/api/interviews?t=${Date.now()}`, { headers: getAuthHeaders() }).catch(() => null),
-          fetch(`/api/health?t=${Date.now()}`).catch(() => null)
+          fetch(`/api/interviews?t=${Date.now()}`, { headers: getAuthHeaders() }).catch(() => null)
         ]);
         if (recsRes && recsRes.ok) {
           const recs = await recsRes.json();
@@ -186,10 +181,6 @@ export const AdminProvider = ({ children }) => {
         if (intRes && intRes.ok) {
           const ints = await intRes.json();
           if (Array.isArray(ints)) setInterviews(ints);
-        }
-        if (healthRes && healthRes.ok) {
-          const health = await healthRes.json();
-          setStorageHealth(health);
         }
       } catch (e) {}
 
@@ -250,14 +241,6 @@ export const AdminProvider = ({ children }) => {
       setApplications((prev) =>
         prev.map((app) => (app.id === id ? { ...app, status: newStatus } : app))
       );
-
-      if (hasCustomSupabase()) {
-        try {
-          await supabase.from('applications').update({ status: newStatus }).eq('id', id);
-        } catch (err) {
-          console.warn('Failed to update status in Supabase:', err);
-        }
-      }
 
       return { success: true };
     } catch (err) {

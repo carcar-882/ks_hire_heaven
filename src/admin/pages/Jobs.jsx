@@ -42,7 +42,7 @@ const DEFAULT_JOB = {
 };
 
 const Jobs = () => {
-  const { jobs, addJob, updateJob, setJobStatus, deleteJob, loading, refreshData, storageHealth } = useAdmin();
+  const { jobs, addJob, updateJob, setJobStatus, deleteJob, loading, error, refreshData, storageHealth } = useAdmin();
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
   const [feedback, setFeedback] = useState(null);
@@ -569,22 +569,23 @@ const Jobs = () => {
         </div>
       </div>
 
-      {storageHealth && storageHealth.storageMode === 'vercel-tmp-json' && !storageHealth.persistentRemote && (
+      {(error || (storageHealth && storageHealth.storageMode === 'unconfigured')) && (
         <div style={{
-          padding: '12px 16px',
+          padding: '14px 18px',
           marginBottom: '20px',
           borderRadius: '8px',
-          backgroundColor: '#fffbeb',
-          color: '#92400e',
-          border: '1px solid #fde68a',
+          backgroundColor: '#fef2f2',
+          color: '#991b1b',
+          border: '1px solid #fecaca',
           display: 'flex',
           alignItems: 'center',
-          gap: '10px',
-          fontSize: '0.875rem'
+          gap: '12px',
+          fontSize: '0.875rem',
+          fontWeight: 500
         }}>
           <AlertTriangle size={18} style={{ flexShrink: 0 }} />
           <span>
-            <strong>Serverless Temporary Storage Active:</strong> Configure Upstash/Vercel KV (<code>KV_REST_API_URL</code> &amp; <code>KV_REST_API_TOKEN</code>) or an active Supabase project in Vercel Environment Variables to persist changes across serverless cold starts and deployments.
+            {error || storageHealth?.error || 'Persistent database (Supabase) is not configured. Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables.'}
           </span>
         </div>
       )}

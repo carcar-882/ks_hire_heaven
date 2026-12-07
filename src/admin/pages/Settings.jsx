@@ -61,7 +61,7 @@ const Settings = () => {
       } else {
         setFeedback({
           type: 'error',
-          message: 'Unable to synchronize settings with the remote database. Please check your connection and try again.'
+          message: result?.error || 'Unable to synchronize settings with the remote database. Please check your connection and try again.'
         });
       }
     } catch (error) {

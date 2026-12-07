@@ -1,5 +1,4 @@
 import { useState, useRef, useEffect } from 'react';
-import { supabase, hasCustomSupabase } from '../lib/supabase';
 import { motion, AnimatePresence } from 'framer-motion';
 import { X, CheckCircle, AlertCircle, Loader2 } from 'lucide-react';
 import { careersEmail } from '../data/jobs';
@@ -126,29 +125,10 @@ export default function ApplicationModal({ isOpen, onClose, initialRole, jobId }
     setDbErrorMsg('');
 
     try {
-      let resume_url = null;
       let resume_data = null;
       const resume_name = resume ? resume.name : null;
 
-      if (resume && hasCustomSupabase()) {
-        try {
-          const fileExt = resume.name.split('.').pop();
-          const fileName = `${Date.now()}_${Math.random().toString(36).substring(7)}.${fileExt}`;
-
-          const { error: uploadError } = await supabase.storage
-            .from('resumes')
-            .upload(fileName, resume);
-
-          if (!uploadError) {
-            const { data: { publicUrl } } = supabase.storage.from('resumes').getPublicUrl(fileName);
-            resume_url = publicUrl;
-          }
-        } catch (uploadErr) {
-          console.warn('Resume storage notice:', uploadErr);
-        }
-      }
-
-      if (resume && !resume_url && resume.size <= 2.5 * 1024 * 1024) {
+      if (resume && resume.size <= 2.5 * 1024 * 1024) {
         try {
           resume_data = await readFileAsDataUrl(resume);
         } catch {}
@@ -170,7 +150,7 @@ export default function ApplicationModal({ isOpen, onClose, initialRole, jobId }
         job_id: jobId === 'general-application' ? null : jobId,
         status: 'New',
         application_number: generatedAppNumber,
-        resume_url,
+        resume_url: null,
         resume_name,
         resume_data,
         created_at: new Date().toISOString()
@@ -194,13 +174,6 @@ export default function ApplicationModal({ isOpen, onClose, initialRole, jobId }
 
       const finalAppId = savedData.id || 'app_' + Date.now();
       const finalAppNumber = savedData.application_number || generatedAppNumber;
-
-      if (hasCustomSupabase()) {
-        try {
-          const { resume_data: _omitted, ...supabasePayload } = payload;
-          await supabase.from('applications').insert([supabasePayload]);
-        } catch {}
-      }
 
       setApplicationId(finalAppId);
       setApplicationNumber(finalAppNumber);
