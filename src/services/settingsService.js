@@ -262,15 +262,9 @@ export const saveSettings = async (newSettings, options = {}) => {
         } else {
           let errBody = '';
           try {
-            const errJson = await postRes.json();
+            const errJson = await res.json();
             errBody = errJson?.error || '';
           } catch {}
-          if (!errBody) {
-            try {
-              const errJson = await res.json();
-              errBody = errJson?.error || '';
-            } catch {}
-          }
           remoteError = errBody || `Server responded with status ${res.status}`;
         }
       }
@@ -279,7 +273,44 @@ export const saveSettings = async (newSettings, options = {}) => {
     }
   }
 
-  // 2. Authoritative verification: only confirm persistence if backend DB write succeeded
+  // 2. Also persist to Supabase if custom credentials configured
+  if (hasCustomSupabase()) {
+    try {
+      const { data, error } = await supabase.from('settings').upsert({
+        id: 1,
+        company_name: confirmedData.company_name,
+        tagline: confirmedData.tagline,
+        description: confirmedData.description,
+        email: confirmedData.email,
+        phone: confirmedData.phone,
+        whatsapp: confirmedData.whatsapp,
+        address: confirmedData.office_location,
+        office_location: confirmedData.office_location,
+        maps_link: confirmedData.maps_link,
+        cin: confirmedData.cin,
+        incorporation_date: confirmedData.incorporation_date,
+        linkedin: confirmedData.linkedin,
+        instagram: confirmedData.instagram,
+        x: confirmedData.x,
+        updated_at: confirmedData.updated_at
+      }).select().single();
+
+      if (!error) {
+        remoteSuccess = true;
+        if (data) {
+          confirmedData = normalizeSettings({ ...confirmedData, ...data });
+        }
+      } else if (!remoteSuccess) {
+        remoteError = error.message;
+      }
+    } catch (err) {
+      if (!remoteSuccess) {
+        remoteError = err?.message || 'Remote database error';
+      }
+    }
+  }
+
+  // 3. Authoritative verification: only confirm persistence if remote DB write succeeded
   if (remoteSuccess) {
     if (typeof localStorage !== 'undefined') {
       try {

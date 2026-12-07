@@ -73,8 +73,7 @@ export default function Careers() {
       });
 
       if (!res.ok) {
-        const errBody = await res.json().catch(() => ({}));
-        throw new Error(errBody.error || `Server returned status ${res.status}`);
+        throw new Error(`Server returned status ${res.status}`);
       }
 
       const apiData = await res.json();
@@ -86,7 +85,7 @@ export default function Careers() {
       setJobs(formattedJobs);
     } catch (err) {
       console.error('Error fetching jobs from database API:', err);
-      setError(err?.message || 'Unable to load jobs. Please try again.');
+      setError('Unable to load jobs. Please try again.');
     } finally {
       setLoading(false);
     }

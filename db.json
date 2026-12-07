@@ -145,7 +145,7 @@
         "Hybrid Cloud",
         "Enterprise Cloud Architecture"
       ],
-      "status": "Published",
+      "status": "Draft",
       "required_skills": [
         "10+ years IT experience",
         "Azure Architecture",
@@ -168,8 +168,7 @@
       "salary_max": "15",
       "package": "₹10–15 LPA",
       "openings": 1,
-      "application_deadline": "",
-      "updated_at": "2026-12-07T05:54:12.435Z"
+      "application_deadline": ""
     },
     {
       "id": 3,
@@ -214,7 +213,7 @@
         "Hybrid Networking",
         "Network Security"
       ],
-      "status": "Published",
+      "status": "Draft",
       "required_skills": [
         "4+ years relevant experience",
         "Azure Networking",
@@ -238,8 +237,7 @@
       "salary_max": "11",
       "package": "₹7–11 LPA",
       "openings": 1,
-      "application_deadline": "",
-      "updated_at": "2026-12-07T05:54:12.448Z"
+      "application_deadline": ""
     },
     {
       "id": 4,
@@ -276,7 +274,7 @@
         "Azure CLI",
         "Cloud Infrastructure"
       ],
-      "status": "Published",
+      "status": "Draft",
       "required_skills": [
         "4+ years experience",
         "Azure",
@@ -297,8 +295,7 @@
       "salary_max": "11",
       "package": "₹7–11 LPA",
       "openings": 1,
-      "application_deadline": "",
-      "updated_at": "2026-12-07T05:54:12.448Z"
+      "application_deadline": ""
     },
     {
       "id": 5,

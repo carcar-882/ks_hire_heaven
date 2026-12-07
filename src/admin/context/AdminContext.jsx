@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import { supabase, hasCustomSupabase } from '../../lib/supabase';
 import { notifyJobsUpdated, subscribeToJobsUpdates } from '../../services/jobsSync';
-import { normalizeJobRecord, mergeJobUpdate, normalizeJobStatus } from '../../utils/jobUtils';
+import { normalizeJobRecord } from '../../utils/jobUtils';
 
 const AdminContext = createContext();
 
@@ -43,7 +44,6 @@ export const AdminProvider = ({ children }) => {
   const [interviews, setInterviews] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const [storageHealth, setStorageHealth] = useState(null);
 
   const getAuthHeaders = useCallback(
     (extra = {}) => {
@@ -110,15 +110,6 @@ export const AdminProvider = ({ children }) => {
       let loadedApps = [];
       let jobsApiSucceeded = false;
 
-      // Fetch storage health status first so configuration errors surface clearly
-      try {
-        const healthRes = await fetch(`/api/health?t=${Date.now()}`, { cache: 'no-store' }).catch(() => null);
-        if (healthRes && healthRes.ok) {
-          const health = await healthRes.json();
-          setStorageHealth(health);
-        }
-      } catch (e) {}
-
       // 1. Fetch ALL jobs (Published, Draft, Closed, Archived) from unified /api/jobs?scope=admin
       const jobsRes = await fetch(`/api/jobs?scope=admin&t=${Date.now()}`, {
         cache: 'no-store',
@@ -131,13 +122,12 @@ export const AdminProvider = ({ children }) => {
       }
 
       if (!jobsRes.ok) {
-        const errBody = await jobsRes.json().catch(() => ({}));
-        throw new Error(errBody.error || `Failed to fetch jobs (status ${jobsRes.status})`);
+        throw new Error(`Failed to fetch jobs (status ${jobsRes.status})`);
       }
 
       const apiJobs = await jobsRes.json();
       if (Array.isArray(apiJobs)) {
-        loadedJobs = apiJobs.map((j, i) => normalizeJobRecord(j, i));
+        loadedJobs = apiJobs.map(normalizeJobRecord);
         jobsApiSucceeded = true;
       }
 
@@ -156,6 +146,19 @@ export const AdminProvider = ({ children }) => {
         const apiApps = await appsRes.json();
         if (Array.isArray(apiApps)) {
           loadedApps = apiApps;
+        }
+      }
+
+      if (loadedApps.length === 0 && hasCustomSupabase()) {
+        try {
+          const { data: appsData, error: appsError } = await supabase
+            .from('applications')
+            .select('*');
+          if (!appsError && appsData) {
+            loadedApps = appsData;
+          }
+        } catch (e) {
+          console.warn('Applications remote fetch error:', e);
         }
       }
 
@@ -242,6 +245,14 @@ export const AdminProvider = ({ children }) => {
         prev.map((app) => (app.id === id ? { ...app, status: newStatus } : app))
       );
 
+      if (hasCustomSupabase()) {
+        try {
+          await supabase.from('applications').update({ status: newStatus }).eq('id', id);
+        } catch (err) {
+          console.warn('Failed to update status in Supabase:', err);
+        }
+      }
+
       return { success: true };
     } catch (err) {
       return { success: false, error: err?.message || 'Network error updating status.' };
@@ -249,22 +260,16 @@ export const AdminProvider = ({ children }) => {
   };
 
   const addJob = async (job) => {
-    const requestedStatus = normalizeJobStatus(job.status, 'Draft');
-    const payload = normalizeJobRecord(
-      {
-        ...job,
-        status: requestedStatus,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
-      },
-      0,
-      { defaultStatus: requestedStatus }
-    );
+    const payload = normalizeJobRecord({
+      ...job,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    });
 
     try {
       const res = await fetch('/api/jobs', {
         method: 'POST',
-        headers: getAuthHeaders({ 'Content-Type': 'application/json', 'Cache-Control': 'no-cache, no-store' }),
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload)
       });
 
@@ -278,7 +283,7 @@ export const AdminProvider = ({ children }) => {
         return { success: false, error: data.error || `Failed to save job (status ${res.status})` };
       }
 
-      const savedJob = normalizeJobRecord(data, 0, { defaultStatus: requestedStatus });
+      const savedJob = normalizeJobRecord(data);
 
       setJobs((prev) => [
         savedJob,
@@ -293,15 +298,17 @@ export const AdminProvider = ({ children }) => {
   };
 
   const updateJob = async (id, updatedJob) => {
-    const existing = jobs.find((j) => String(j.id) === String(id) || String(j.job_id) === String(id));
-    // Preserve existing status if omitted in partial update
-    const jobPayload = existing ? mergeJobUpdate(existing, updatedJob) : { ...updatedJob, id, updated_at: new Date().toISOString() };
+    const jobPayload = normalizeJobRecord({
+      ...updatedJob,
+      id,
+      updated_at: new Date().toISOString()
+    });
 
     try {
       const targetId = encodeURIComponent(String(id));
       const res = await fetch(`/api/jobs/${targetId}`, {
-        method: 'PATCH',
-        headers: getAuthHeaders({ 'Content-Type': 'application/json', 'Cache-Control': 'no-cache, no-store' }),
+        method: 'PUT',
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(jobPayload)
       });
 
@@ -315,7 +322,7 @@ export const AdminProvider = ({ children }) => {
         return { success: false, error: data.error || `Failed to update job (status ${res.status})` };
       }
 
-      const savedJob = normalizeJobRecord(data, 0, { defaultStatus: data.status || existing?.status || 'Draft' });
+      const savedJob = normalizeJobRecord(data);
 
       setJobs((prev) =>
         prev.map((job) =>
@@ -331,45 +338,11 @@ export const AdminProvider = ({ children }) => {
   };
 
   const setJobStatus = async (job, nextStatus) => {
-    const targetStatus = normalizeJobStatus(nextStatus, null);
-    if (!targetStatus) {
-      return { success: false, error: 'Invalid target status.' };
+    const cleanJob = { ...job };
+    if (nextStatus !== 'Archived') {
+      cleanJob.archived_at = null;
     }
-
-    try {
-      const targetId = encodeURIComponent(String(job.id));
-      const res = await fetch(`/api/jobs/${targetId}/status`, {
-        method: 'PATCH',
-        headers: getAuthHeaders({ 'Content-Type': 'application/json', 'Cache-Control': 'no-cache, no-store' }),
-        body: JSON.stringify({ status: targetStatus })
-      });
-
-      if (res.status === 401) {
-        logout();
-        return { success: false, error: 'Session expired. Please sign in again.' };
-      }
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        return { success: false, error: data.error || `Failed to update job status (status ${res.status})` };
-      }
-
-      const savedJob = normalizeJobRecord(data, 0, { defaultStatus: targetStatus });
-      if (savedJob.status !== targetStatus) {
-        return { success: false, error: `Status verification failed: expected ${targetStatus}, got ${savedJob.status}` };
-      }
-
-      setJobs((prev) =>
-        prev.map((item) =>
-          String(item.id) === String(job.id) || String(item.job_id) === String(job.job_id) ? savedJob : item
-        )
-      );
-
-      notifyJobsUpdated({ action: 'status', id: savedJob.id, status: savedJob.status });
-      return { success: true, data: savedJob };
-    } catch (err) {
-      return { success: false, error: err?.message || 'Network error changing job status.' };
-    }
+    return updateJob(job.id, { ...cleanJob, status: nextStatus });
   };
 
   const deleteJob = async (id) => {
@@ -415,7 +388,6 @@ export const AdminProvider = ({ children }) => {
         kpis,
         loading,
         error,
-        storageHealth,
         updateApplicationStatus,
         addJob,
         updateJob,

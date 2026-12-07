@@ -3,11 +3,8 @@ import { fileURLToPath } from 'url';
 import { dirname, resolve } from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
-import { createClient } from '@supabase/supabase-js';
 import {
   normalizeJobRecord,
-  normalizeJobStatus,
-  mergeJobUpdate,
   validateJobPayload,
   isJobPubliclyAvailable,
   isJobExpired,
@@ -22,6 +19,23 @@ const jsonServer = require('json-server');
 const cors = require('cors');
 
 const defaultDbPath = resolve(__dirname, '../db.json');
+let activeDbPath = defaultDbPath;
+
+// In Vercel / Lambda serverless environments, root bundle is read-only; /tmp is writable
+if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) {
+  const tmpDbPath = '/tmp/db.json';
+  if (!fs.existsSync(tmpDbPath)) {
+    try {
+      const initialData = fs.readFileSync(defaultDbPath, 'utf8');
+      fs.writeFileSync(tmpDbPath, initialData, 'utf8');
+    } catch (e) {
+      console.warn('Error initializing /tmp/db.json:', e);
+    }
+  }
+  if (fs.existsSync(tmpDbPath)) {
+    activeDbPath = tmpDbPath;
+  }
+}
 
 // ---------- Auth Configuration ----------
 const ADMIN_EMAILS = (
@@ -93,69 +107,173 @@ const requireAdmin = (req, res, next) => {
   next();
 };
 
-// ---------- Strict Column Mappers for Supabase PostgreSQL ----------
-const toSupabaseJobRow = (job) => ({
-  id: String(job.id),
-  job_id: String(job.job_id || job.id),
-  title: job.title || '',
-  department: job.department || 'Engineering',
-  category: job.category || job.department || 'Engineering',
-  description: job.description || '',
-  short_description: job.shortDescription || job.description || '',
-  responsibilities: Array.isArray(job.responsibilities) ? job.responsibilities : [],
-  required_skills: Array.isArray(job.required_skills) ? job.required_skills : [],
-  location: job.location || 'Hyderabad',
-  experience: job.experience || 'Experienced',
-  employment_type: job.employment_type || 'Full Time',
-  salary: job.salary || '',
-  package: job.package || job.salary || '',
-  salary_min: job.salary_min !== undefined ? String(job.salary_min) : '',
-  salary_max: job.salary_max !== undefined ? String(job.salary_max) : '',
-  salary_currency: job.salary_currency || 'INR',
-  salary_period: job.salary_period || 'LPA',
-  openings: Number.isFinite(Number(job.openings)) && Number(job.openings) >= 1 ? Number(job.openings) : 1,
-  application_deadline: job.application_deadline || '',
-  badge: job.badge || null,
-  project: job.project || null,
-  project_tenure: job.projectTenure || job.project_tenure || null,
-  status: normalizeJobStatus(job.status, 'Draft'),
-  archived_at: job.archived_at || null,
-  created_at: job.created_at || new Date().toISOString(),
-  updated_at: job.updated_at || new Date().toISOString()
-});
+// ---------- Shared Remote + Disk Storage Adapter ----------
+const KV_URL = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '';
+const KV_TOKEN = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '';
+const KV_DB_KEY = process.env.KV_DB_KEY || 'ks_hire_heaven_db_v1';
 
-const fromSupabaseJobRow = (row, idx = 0) => {
-  if (!row) return null;
-  return normalizeJobRecord(
-    {
-      ...row,
-      shortDescription: row.short_description || row.description || '',
-      projectTenure: row.project_tenure || row.projectTenure || ''
-    },
-    idx,
-    { defaultStatus: normalizeJobStatus(row.status, 'Draft') }
-  );
+const SUPA_URL = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
+const SUPA_KEY =
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  process.env.SUPABASE_ANON_KEY ||
+  process.env.VITE_SUPABASE_ANON_KEY ||
+  '';
+const hasRemoteSupabase = Boolean(
+  SUPA_URL && SUPA_KEY && !SUPA_URL.includes('gzspuubdjcllvejfqcmz')
+);
+const hasRemoteKV = Boolean(KV_URL && KV_TOKEN);
+
+const getStorageMode = () => {
+  if (hasRemoteKV) return 'upstash-kv';
+  if (hasRemoteSupabase) return 'supabase-rest';
+  if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) return 'vercel-tmp-json';
+  return 'local-db-json';
 };
 
-const toSupabaseSettingsRow = (s = {}) => ({
-  id: 1,
-  company_name: s.company_name || s.companyName || 'KS HIRE HEAVEN SOFTWARE INDIA PRIVATE LIMITED',
-  tagline: s.tagline || '',
-  description: s.description || '',
-  email: s.email || s.supportEmail || s.companyEmail || '',
-  phone: s.phone || s.primaryPhone || '',
-  whatsapp: s.whatsapp || s.whatsappNumber || '',
-  address: s.address || s.office_location || s.officeLocation || '',
-  office_location: s.office_location || s.address || s.officeLocation || '',
-  maps_link: s.maps_link || s.mapsLink || '',
-  cin: s.cin || 'U62020TS2026PTC225045',
-  incorporation_date: s.incorporation_date || s.incorporationDate || '2026',
-  linkedin: s.linkedin || '',
-  instagram: s.instagram || '',
-  x: s.x || '',
-  updated_at: new Date().toISOString()
+const readSeedFromDisk = () => {
+  try {
+    const raw = fs.readFileSync(activeDbPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return ensureStoreShape(parsed);
+  } catch {
+    try {
+      const fallbackRaw = fs.readFileSync(defaultDbPath, 'utf8');
+      return ensureStoreShape(JSON.parse(fallbackRaw));
+    } catch {
+      return ensureStoreShape({});
+    }
+  }
+};
+
+const ensureStoreShape = (data = {}) => ({
+  jobs: Array.isArray(data.jobs) ? data.jobs.map((j, i) => normalizeJobRecord(j, i)) : [],
+  applications: Array.isArray(data.applications) ? data.applications : [],
+  recruiters: Array.isArray(data.recruiters) ? data.recruiters : [],
+  interviews: Array.isArray(data.interviews) ? data.interviews : [],
+  websiteSettings:
+    data.websiteSettings && typeof data.websiteSettings === 'object' ? data.websiteSettings : {}
 });
 
+const readStore = async () => {
+  if (hasRemoteKV) {
+    try {
+      const res = await fetch(`${KV_URL.replace(/\/$/, '')}/get/${encodeURIComponent(KV_DB_KEY)}`, {
+        headers: { Authorization: `Bearer ${KV_TOKEN}` }
+      });
+      if (res.ok) {
+        const json = await res.json();
+        if (json && json.result) {
+          const parsed = typeof json.result === 'string' ? JSON.parse(json.result) : json.result;
+          if (parsed && typeof parsed === 'object') {
+            return ensureStoreShape(parsed);
+          }
+        } else {
+          // Initialize remote KV with seed data on first run
+          const seed = readSeedFromDisk();
+          await writeStore(seed);
+          return seed;
+        }
+      }
+    } catch (err) {
+      console.warn('KV read fallback to local disk:', err?.message);
+    }
+  }
+
+  return readSeedFromDisk();
+};
+
+const writeStore = async (storeData) => {
+  const normalizedStore = ensureStoreShape(storeData);
+
+  if (hasRemoteKV) {
+    const res = await fetch(`${KV_URL.replace(/\/$/, '')}/set/${encodeURIComponent(KV_DB_KEY)}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${KV_TOKEN}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(normalizedStore)
+    });
+    if (!res.ok) {
+      throw new Error(`Remote KV write failed with status ${res.status}`);
+    }
+  }
+
+  // Always keep activeDbPath synchronized
+  try {
+    fs.writeFileSync(activeDbPath, JSON.stringify(normalizedStore, null, 2), 'utf8');
+  } catch (fsErr) {
+    if (!hasRemoteKV) {
+      throw new Error(`Database disk write failed: ${fsErr?.message}`);
+    }
+  }
+
+  // Keep json-server router in-memory db aligned if loaded
+  try {
+    if (router && router.db) {
+      router.db.setState(normalizedStore);
+    }
+  } catch {}
+
+  return normalizedStore;
+};
+
+// Optional Supabase mirror helper when custom Supabase server credentials are configured
+const syncJobToSupabase = async (action, jobData, matchId) => {
+  if (!hasRemoteSupabase) return;
+  try {
+    const base = `${SUPA_URL.replace(/\/$/, '')}/rest/v1/jobs`;
+    const headers = {
+      apikey: SUPA_KEY,
+      Authorization: `Bearer ${SUPA_KEY}`,
+      'Content-Type': 'application/json',
+      Prefer: 'return=representation'
+    };
+    if (action === 'create') {
+      await fetch(base, { method: 'POST', headers, body: JSON.stringify(jobData) });
+    } else if (action === 'update') {
+      await fetch(`${base}?job_id=eq.${encodeURIComponent(String(matchId))}`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify(jobData)
+      });
+    } else if (action === 'delete') {
+      await fetch(`${base}?job_id=eq.${encodeURIComponent(String(matchId))}`, {
+        method: 'DELETE',
+        headers
+      });
+    }
+  } catch (err) {
+    console.warn('Supabase sync notice:', err?.message);
+  }
+};
+
+// ---------- Express / json-server Setup ----------
+const server = jsonServer.create();
+const middlewares = jsonServer.defaults({ noCache: true });
+
+server.use(
+  cors({
+    origin: '*',
+    credentials: true
+  })
+);
+
+// Prevent browser, Vercel CDN, or proxy caching on all API routes
+server.use((req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
+  next();
+});
+
+server.use(jsonServer.bodyParser);
+server.use(middlewares);
+
+const router = jsonServer.router(activeDbPath);
+
+// ---------- Settings Normalization ----------
 const normalizeSettingsPayload = (current = {}, incoming = {}) => {
   const merged = { ...current, ...incoming };
 
@@ -216,35 +334,92 @@ const normalizeSettingsPayload = (current = {}, incoming = {}) => {
   };
 };
 
-const toSupabaseApplicationRow = (app) => ({
-  application_number: app.application_number,
-  job_id: app.job_id || null,
-  name: app.name,
-  email: app.email,
-  phone: app.phone,
-  role: app.role,
-  experience: app.experience,
-  location: app.location,
-  currentctc: app.currentctc || '',
-  expectedctc: app.expectedctc || '',
-  noticeperiod: app.noticeperiod,
-  message: app.message || '',
-  resume_name: app.resume_name || null,
-  resume_url: app.resume_url || null,
-  resume_data: app.resume_data || null,
-  status: app.status || 'New',
-  created_at: app.created_at || new Date().toISOString(),
-  updated_at: app.updated_at || new Date().toISOString()
-});
+// ---------- Health Check ----------
+const handleHealth = async (req, res) => {
+  try {
+    const store = await readStore();
+    const publishedCount = store.jobs.filter((j) => isJobPubliclyAvailable(j)).length;
+    res.json({
+      status: 'ok',
+      storageMode: getStorageMode(),
+      persistentRemote: hasRemoteKV || hasRemoteSupabase,
+      jobsCount: store.jobs.length,
+      publishedJobsCount: publishedCount,
+      applicationsCount: store.applications.length,
+      timestamp: new Date().toISOString()
+    });
+  } catch (err) {
+    res.status(500).json({ status: 'error', error: err?.message });
+  }
+};
+server.get('/health', handleHealth);
+server.get('/api/health', handleHealth);
 
-const fromSupabaseApplicationRow = (row) => ({
-  ...row,
-  currentCTC: row.currentctc || '',
-  expectedCTC: row.expectedctc || '',
-  noticePeriod: row.noticeperiod || '',
-  resumeName: row.resume_name || null,
-  dateApplied: row.created_at || row.dateApplied
-});
+// ---------- Admin Auth Routes ----------
+const handleAdminLogin = (req, res) => {
+  const { email, password } = req.body || {};
+  const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  if (!ADMIN_EMAILS.includes(normalizedEmail) || password !== ADMIN_PASSWORD) {
+    return res.status(401).json({ error: 'Invalid email or password.' });
+  }
+  const exp = Date.now() + TOKEN_TTL_MS;
+  const token = signToken({ email: normalizedEmail, role: 'Super Admin', exp });
+  res.json({
+    token,
+    expiresAt: new Date(exp).toISOString(),
+    user: { email: normalizedEmail, role: 'Super Admin' }
+  });
+};
+
+const handleAdminVerify = (req, res) => {
+  const admin = getAdminFromReq(req);
+  if (!admin) {
+    return res.status(401).json({ authenticated: false });
+  }
+  res.json({ authenticated: true, user: { email: admin.email, role: admin.role } });
+};
+
+server.post('/admin/login', handleAdminLogin);
+server.post('/api/admin/login', handleAdminLogin);
+server.get('/admin/verify', handleAdminVerify);
+server.get('/api/admin/verify', handleAdminVerify);
+
+// ---------- Website Settings Routes ----------
+const handleGetSettings = async (req, res) => {
+  try {
+    const store = await readStore();
+    res.json(store.websiteSettings || {});
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to fetch settings' });
+  }
+};
+
+const handlePutSettings = async (req, res) => {
+  try {
+    const store = await readStore();
+    const updated = normalizeSettingsPayload(store.websiteSettings || {}, req.body || {});
+    store.websiteSettings = updated;
+    await writeStore(store);
+    res.json(updated);
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to save settings: ' + (err?.message || err) });
+  }
+};
+
+server.get('/websiteSettings', handleGetSettings);
+server.get('/api/websiteSettings', handleGetSettings);
+server.put('/websiteSettings', requireAdmin, handlePutSettings);
+server.put('/api/websiteSettings', requireAdmin, handlePutSettings);
+server.post('/websiteSettings', requireAdmin, handlePutSettings);
+server.post('/api/websiteSettings', requireAdmin, handlePutSettings);
+
+// ---------- Jobs CRUD & Publishing Routes ----------
+const findJobIndex = (jobsList, rawId) => {
+  const target = String(rawId);
+  return jobsList.findIndex(
+    (j) => String(j.id) === target || String(j.job_id) === target
+  );
+};
 
 const slugifyTitle = (title = '') => {
   const slug = String(title)
@@ -254,877 +429,447 @@ const slugifyTitle = (title = '') => {
   return slug || 'job';
 };
 
-const VALID_APP_STATUSES = ['New', 'Pipeline', 'Shortlisted', 'Interview', 'Selected', 'Rejected', 'Hired'];
+const handleGetJobs = async (req, res) => {
+  try {
+    const store = await readStore();
+    const isAdminScope = req.query.scope === 'admin' && Boolean(getAdminFromReq(req));
 
-// ---------- Express App Factory ----------
-export function createApiServer(options = {}) {
-  const env = options.env || process.env;
-  const localDbPath = options.dbPath || defaultDbPath;
+    let list = store.jobs.map((j, idx) => normalizeJobRecord(j, idx));
 
-  const isServerless =
-    options.isServerless !== undefined
-      ? options.isServerless
-      : Boolean(env.VERCEL || env.AWS_LAMBDA_FUNCTION_NAME);
-
-  const supaUrl = (env.SUPABASE_URL || env.VITE_SUPABASE_URL || '').trim();
-  const supaKey = (
-    env.SUPABASE_SERVICE_ROLE_KEY ||
-    env.SUPABASE_ANON_KEY ||
-    ''
-  ).trim();
-
-  const isSupabaseConfigured = Boolean(
-    supaUrl && supaKey && !supaUrl.includes('gzspuubdjcllvejfqcmz')
-  );
-
-  const supabaseAdmin = isSupabaseConfigured
-    ? createClient(supaUrl, supaKey, {
-        auth: { persistSession: false, autoRefreshToken: false }
-      })
-    : null;
-
-  const getStorageMode = () => {
-    if (isSupabaseConfigured) return 'supabase-postgres';
-    if (isServerless) return 'unconfigured';
-    return 'local-db-json';
-  };
-
-  // Middleware: in Vercel/serverless production, NEVER fall back to /tmp/db.json
-  const requireConfiguredDatabase = (req, res, next) => {
-    if (isServerless && !supabaseAdmin) {
-      return res.status(503).json({
-        error:
-          'Persistent database is not configured. Please set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables and apply the Supabase schema migrations.',
-        code: 'SUPABASE_NOT_CONFIGURED'
-      });
+    if (!isAdminScope) {
+      list = list.filter((j) => isJobPubliclyAvailable(j));
+    } else if (req.query.status && req.query.status !== 'All') {
+      list = list.filter((j) => j.status === req.query.status);
     }
-    next();
-  };
 
-  // Local disk helper (ONLY for offline local dev / unit tests when !isServerless && !supabaseAdmin)
-  const ensureStoreShape = (data = {}) => ({
-    jobs: Array.isArray(data.jobs) ? data.jobs.map((j, i) => normalizeJobRecord(j, i)) : [],
-    applications: Array.isArray(data.applications) ? data.applications : [],
-    recruiters: Array.isArray(data.recruiters) ? data.recruiters : [],
-    interviews: Array.isArray(data.interviews) ? data.interviews : [],
-    websiteSettings:
-      data.websiteSettings && typeof data.websiteSettings === 'object' ? data.websiteSettings : {}
-  });
+    // Optional server-side filtering
+    const q = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    if (q) {
+      list = list.filter(
+        (j) =>
+          j.title.toLowerCase().includes(q) ||
+          j.description.toLowerCase().includes(q) ||
+          j.department.toLowerCase().includes(q) ||
+          j.location.toLowerCase().includes(q) ||
+          j.required_skills.some((s) => s.toLowerCase().includes(q))
+      );
+    }
 
-  const readLocalDiskStore = () => {
-    const raw = fs.readFileSync(localDbPath, 'utf8');
-    return ensureStoreShape(JSON.parse(raw));
-  };
+    if (req.query.category && req.query.category !== 'All Roles') {
+      list = list.filter((j) => j.department === req.query.category);
+    }
+    if (req.query.location && req.query.location !== 'All Locations') {
+      list = list.filter((j) => j.location.toLowerCase() === String(req.query.location).toLowerCase());
+    }
+    if (req.query.type && req.query.type !== 'All Types') {
+      list = list.filter((j) => j.employment_type === req.query.type);
+    }
+    if (req.query.experience && req.query.experience !== 'All Experience') {
+      list = list.filter((j) => matchesExperienceFilter(j.experience, req.query.experience));
+    }
 
-  const writeLocalDiskStore = (storeData) => {
-    const normalized = ensureStoreShape(storeData);
-    fs.writeFileSync(localDbPath, JSON.stringify(normalized, null, 2), 'utf8');
-    return normalized;
-  };
-
-  const findLocalJobIndex = (jobsList, rawId) => {
-    const target = String(rawId);
-    return jobsList.findIndex(
-      (j) => String(j.id) === target || String(j.job_id) === target
-    );
-  };
-
-  // ---------- Database Abstraction Operations ----------
-  const db = {
-    async findJobByIdOrSlug(rawId) {
-      const target = String(rawId);
-      if (supabaseAdmin) {
-        const { data: byId, error: errId } = await supabaseAdmin
-          .from('jobs')
-          .select('*')
-          .eq('id', target)
-          .maybeSingle();
-        if (errId) throw new Error(errId.message);
-        if (byId) return fromSupabaseJobRow(byId);
-
-        const { data: bySlug, error: errSlug } = await supabaseAdmin
-          .from('jobs')
-          .select('*')
-          .eq('job_id', target)
-          .maybeSingle();
-        if (errSlug) throw new Error(errSlug.message);
-        return bySlug ? fromSupabaseJobRow(bySlug) : null;
-      }
-
-      const store = readLocalDiskStore();
-      const idx = findLocalJobIndex(store.jobs, target);
-      return idx !== -1 ? normalizeJobRecord(store.jobs[idx], idx) : null;
-    },
-
-    async listJobs() {
-      if (supabaseAdmin) {
-        const { data, error } = await supabaseAdmin
-          .from('jobs')
-          .select('*')
-          .order('updated_at', { ascending: false });
-        if (error) throw new Error(error.message);
-        return (data || []).map((row, idx) => fromSupabaseJobRow(row, idx));
-      }
-
-      const store = readLocalDiskStore();
-      return store.jobs.map((j, idx) => normalizeJobRecord(j, idx));
-    },
-
-    async createJob(candidate) {
-      if (supabaseAdmin) {
-        const row = toSupabaseJobRow(candidate);
-        const { data, error } = await supabaseAdmin
-          .from('jobs')
-          .insert([row])
-          .select()
-          .single();
-        if (error) throw new Error(error.message);
-        return fromSupabaseJobRow(data);
-      }
-
-      const store = readLocalDiskStore();
-      store.jobs.unshift(candidate);
-      const saved = writeLocalDiskStore(store);
-      const idx = findLocalJobIndex(saved.jobs, candidate.id);
-      return idx !== -1 ? saved.jobs[idx] : candidate;
-    },
-
-    async updateJob(existing, updated) {
-      if (supabaseAdmin) {
-        const row = toSupabaseJobRow(updated);
-        // Never overwrite created_at or id on update
-        const { id: _id, created_at: _created, ...updateFields } = row;
-        const { data, error } = await supabaseAdmin
-          .from('jobs')
-          .update(updateFields)
-          .eq('id', String(existing.id))
-          .select()
-          .single();
-        if (error) throw new Error(error.message);
-        return fromSupabaseJobRow(data);
-      }
-
-      const store = readLocalDiskStore();
-      const idx = findLocalJobIndex(store.jobs, existing.id);
-      if (idx === -1) return null;
-      store.jobs[idx] = updated;
-      const saved = writeLocalDiskStore(store);
-      return saved.jobs[idx];
-    },
-
-    async deleteJob(existing) {
-      if (supabaseAdmin) {
-        const { error } = await supabaseAdmin
-          .from('jobs')
-          .delete()
-          .eq('id', String(existing.id));
-        if (error) throw new Error(error.message);
-        return true;
-      }
-
-      const store = readLocalDiskStore();
-      const idx = findLocalJobIndex(store.jobs, existing.id);
-      if (idx === -1) return false;
-      store.jobs.splice(idx, 1);
-      writeLocalDiskStore(store);
-      return true;
-    },
-
-    async listApplications() {
-      if (supabaseAdmin) {
-        const { data, error } = await supabaseAdmin
-          .from('applications')
-          .select('*')
-          .order('created_at', { ascending: false });
-        if (error) throw new Error(error.message);
-        return (data || []).map(fromSupabaseApplicationRow);
-      }
-
-      const store = readLocalDiskStore();
-      return [...store.applications].sort((a, b) => {
-        const ta = new Date(a.created_at || a.dateApplied || 0).getTime();
-        const tb = new Date(b.created_at || b.dateApplied || 0).getTime();
+    // Optional sorting
+    const sortBy = req.query.sort || 'newest';
+    if (sortBy === 'newest') {
+      list.sort((a, b) => {
+        const ta = new Date(a.updated_at || a.created_at || 0).getTime();
+        const tb = new Date(b.updated_at || b.created_at || 0).getTime();
         return tb - ta;
       });
-    },
-
-    async createApplication(appPayload) {
-      if (supabaseAdmin) {
-        let storageUrl = appPayload.resume_url || null;
-        let inlineResumeData = appPayload.resume_data || null;
-
-        // Upload resume binary to private Supabase Storage bucket if provided
-        if (inlineResumeData && inlineResumeData.startsWith('data:')) {
-          const match = inlineResumeData.match(/^data:([^;]+);base64,(.+)$/);
-          if (match) {
-            try {
-              const mime = match[1];
-              const buf = Buffer.from(match[2], 'base64');
-              const safeName = (appPayload.resume_name || 'resume.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
-              const filePath = `${appPayload.application_number}_${Date.now()}_${safeName}`;
-              const { error: uploadErr } = await supabaseAdmin.storage
-                .from('resumes')
-                .upload(filePath, buf, { contentType: mime, upsert: false });
-              if (!uploadErr) {
-                storageUrl = `storage://resumes/${filePath}`;
-                inlineResumeData = null; // Avoid bloating Postgres row when stored in Storage bucket
-              }
-            } catch (uploadCatchErr) {
-              console.warn('Supabase resume bucket fallback to row storage:', uploadCatchErr?.message);
-            }
-          }
-        }
-
-        const row = toSupabaseApplicationRow({
-          ...appPayload,
-          resume_url: storageUrl,
-          resume_data: inlineResumeData
-        });
-        const { data, error } = await supabaseAdmin
-          .from('applications')
-          .insert([row])
-          .select()
-          .single();
-        if (error) throw new Error(error.message);
-        return fromSupabaseApplicationRow(data);
-      }
-
-      const store = readLocalDiskStore();
-      const numericIds = store.applications.map((a) => Number(a.id)).filter((n) => Number.isFinite(n));
-      const nextId = numericIds.length > 0 ? Math.max(...numericIds) + 1 : 1;
-      const newApp = {
-        ...appPayload,
-        id: nextId,
-        resumeName: appPayload.resume_name || null,
-        dateApplied: appPayload.created_at
-      };
-      store.applications.unshift(newApp);
-      writeLocalDiskStore(store);
-      return newApp;
-    },
-
-    async findApplicationById(rawId) {
-      const target = String(rawId);
-      if (supabaseAdmin) {
-        const { data, error } = await supabaseAdmin
-          .from('applications')
-          .select('*')
-          .eq('id', target)
-          .maybeSingle();
-        if (error) throw new Error(error.message);
-        return data ? fromSupabaseApplicationRow(data) : null;
-      }
-
-      const store = readLocalDiskStore();
-      return store.applications.find((a) => String(a.id) === target) || null;
-    },
-
-    async updateApplication(rawId, patchData) {
-      const target = String(rawId);
-      if (supabaseAdmin) {
-        const allowedPatch = {
-          ...(patchData.status ? { status: patchData.status } : {}),
-          updated_at: new Date().toISOString()
-        };
-        const { data, error } = await supabaseAdmin
-          .from('applications')
-          .update(allowedPatch)
-          .eq('id', target)
-          .select()
-          .single();
-        if (error) throw new Error(error.message);
-        return fromSupabaseApplicationRow(data);
-      }
-
-      const store = readLocalDiskStore();
-      const idx = store.applications.findIndex((a) => String(a.id) === target);
-      if (idx === -1) return null;
-      store.applications[idx] = {
-        ...store.applications[idx],
-        ...patchData,
-        id: store.applications[idx].id,
-        updated_at: new Date().toISOString()
-      };
-      writeLocalDiskStore(store);
-      return store.applications[idx];
-    },
-
-    async downloadResume(app) {
-      if (supabaseAdmin && app.resume_url && app.resume_url.startsWith('storage://resumes/')) {
-        const objectPath = app.resume_url.replace('storage://resumes/', '');
-        const { data, error } = await supabaseAdmin.storage.from('resumes').download(objectPath);
-        if (!error && data) {
-          const arrayBuffer = await data.arrayBuffer();
-          return {
-            buffer: Buffer.from(arrayBuffer),
-            mime: data.type || 'application/pdf',
-            filename: app.resume_name || app.resumeName || 'resume.pdf'
-          };
-        }
-      }
-      if (app.resume_data && app.resume_data.startsWith('data:')) {
-        const match = app.resume_data.match(/^data:([^;]+);base64,(.+)$/);
-        if (match) {
-          return {
-            buffer: Buffer.from(match[2], 'base64'),
-            mime: match[1],
-            filename: app.resume_name || app.resumeName || 'resume.pdf'
-          };
-        }
-      }
-      return null;
-    },
-
-    async getSettings() {
-      if (supabaseAdmin) {
-        const { data, error } = await supabaseAdmin
-          .from('settings')
-          .select('*')
-          .eq('id', 1)
-          .maybeSingle();
-        if (error) throw new Error(error.message);
-        return data ? normalizeSettingsPayload({}, data) : {};
-      }
-
-      const store = readLocalDiskStore();
-      return store.websiteSettings || {};
-    },
-
-    async saveSettings(incoming) {
-      if (supabaseAdmin) {
-        const current = await this.getSettings();
-        const normalized = normalizeSettingsPayload(current, incoming);
-        const row = toSupabaseSettingsRow(normalized);
-        const { data, error } = await supabaseAdmin
-          .from('settings')
-          .upsert(row, { onConflict: 'id' })
-          .select()
-          .single();
-        if (error) throw new Error(error.message);
-        return normalizeSettingsPayload(normalized, data);
-      }
-
-      const store = readLocalDiskStore();
-      const updated = normalizeSettingsPayload(store.websiteSettings || {}, incoming);
-      store.websiteSettings = updated;
-      writeLocalDiskStore(store);
-      return updated;
-    },
-
-    async listCollection(tableName) {
-      if (supabaseAdmin) {
-        const { data, error } = await supabaseAdmin.from(tableName).select('*');
-        if (error) throw new Error(error.message);
-        return data || [];
-      }
-
-      const store = readLocalDiskStore();
-      return store[tableName] || [];
+    } else if (sortBy === 'salary_desc') {
+      list.sort((a, b) => (Number(b.salary_max) || 0) - (Number(a.salary_max) || 0));
+    } else if (sortBy === 'salary_asc') {
+      list.sort((a, b) => (Number(a.salary_min) || 0) - (Number(b.salary_min) || 0));
+    } else if (sortBy === 'title_asc') {
+      list.sort((a, b) => a.title.localeCompare(b.title));
     }
-  };
 
-  // ---------- Express Setup ----------
-  const server = jsonServer.create();
-  const middlewares = jsonServer.defaults({ noCache: true });
+    // Optional pagination when ?page= is explicitly passed
+    if (req.query.page !== undefined) {
+      const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+      const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 9));
+      const total = list.length;
+      const totalPages = Math.max(1, Math.ceil(total / limit));
+      const items = list.slice((page - 1) * limit, page * limit);
+      return res.json({ items, total, page, limit, totalPages });
+    }
 
-  server.use(
-    cors({
-      origin: '*',
-      credentials: true
-    })
-  );
+    res.json(list);
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to retrieve jobs.' });
+  }
+};
 
-  server.use((req, res, next) => {
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
-    res.setHeader('Pragma', 'no-cache');
-    res.setHeader('Expires', '0');
-    res.setHeader('Surrogate-Control', 'no-store');
-    next();
-  });
+const handleGetJobById = async (req, res) => {
+  try {
+    const store = await readStore();
+    const idx = findJobIndex(store.jobs, req.params.id);
+    if (idx === -1) {
+      return res.status(404).json({ error: 'Job posting not found.' });
+    }
+    const job = normalizeJobRecord(store.jobs[idx], idx);
+    const isAdmin = Boolean(getAdminFromReq(req)) && req.query.scope === 'admin';
 
-  server.use(jsonServer.bodyParser);
-  server.use(middlewares);
-
-  // ---------- Health Check ----------
-  const handleHealth = async (req, res) => {
-    const mode = getStorageMode();
-    if (isServerless && !supabaseAdmin) {
-      return res.json({
-        status: 'misconfigured',
-        storageMode: mode,
-        persistentRemote: false,
-        error: 'SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not configured in Vercel Environment Variables.',
-        timestamp: new Date().toISOString()
+    if (!isAdmin && !isJobPubliclyAvailable(job)) {
+      return res.status(404).json({
+        error: isJobExpired(job)
+          ? 'This job opening has expired and is no longer accepting applications.'
+          : 'This job posting is currently unavailable or closed.'
       });
     }
 
-    try {
-      const [jobs, apps] = await Promise.all([db.listJobs(), db.listApplications()]);
-      const publishedCount = jobs.filter((j) => isJobPubliclyAvailable(j)).length;
-      res.json({
-        status: 'ok',
-        storageMode: mode,
-        persistentRemote: isSupabaseConfigured,
-        jobsCount: jobs.length,
-        publishedJobsCount: publishedCount,
-        applicationsCount: apps.length,
-        timestamp: new Date().toISOString()
-      });
-    } catch (err) {
-      res.status(500).json({
-        status: 'error',
-        storageMode: mode,
-        persistentRemote: isSupabaseConfigured,
-        error: err?.message || 'Database health check failed.',
-        timestamp: new Date().toISOString()
-      });
+    res.json(job);
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to load job details.' });
+  }
+};
+
+const handleCreateJob = async (req, res) => {
+  try {
+    const incoming = req.body || {};
+    const store = await readStore();
+    const nowIso = new Date().toISOString();
+
+    const baseSlug = slugifyTitle(incoming.title);
+    let uniqueJobId = incoming.job_id && String(incoming.job_id).trim()
+      ? String(incoming.job_id).trim()
+      : `${baseSlug}-${Date.now().toString(36)}`;
+
+    // Guarantee uniqueness
+    if (findJobIndex(store.jobs, uniqueJobId) !== -1) {
+      uniqueJobId = `${baseSlug}-${Date.now().toString(36)}-${Math.floor(Math.random() * 1000)}`;
     }
-  };
 
-  server.get('/health', handleHealth);
-  server.get('/api/health', handleHealth);
-
-  // ---------- Admin Auth Routes ----------
-  const handleAdminLogin = (req, res) => {
-    const { email, password } = req.body || {};
-    const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
-    if (!ADMIN_EMAILS.includes(normalizedEmail) || password !== ADMIN_PASSWORD) {
-      return res.status(401).json({ error: 'Invalid email or password.' });
-    }
-    const exp = Date.now() + TOKEN_TTL_MS;
-    const token = signToken({ email: normalizedEmail, role: 'Super Admin', exp });
-    res.json({
-      token,
-      expiresAt: new Date(exp).toISOString(),
-      user: { email: normalizedEmail, role: 'Super Admin' }
-    });
-  };
-
-  const handleAdminVerify = (req, res) => {
-    const admin = getAdminFromReq(req);
-    if (!admin) {
-      return res.status(401).json({ authenticated: false });
-    }
-    res.json({ authenticated: true, user: { email: admin.email, role: admin.role } });
-  };
-
-  server.post('/admin/login', handleAdminLogin);
-  server.post('/api/admin/login', handleAdminLogin);
-  server.get('/admin/verify', handleAdminVerify);
-  server.get('/api/admin/verify', handleAdminVerify);
-
-  // ---------- Website Settings Routes ----------
-  const handleGetSettings = async (req, res) => {
-    try {
-      const settings = await db.getSettings();
-      res.json(settings);
-    } catch (err) {
-      res.status(500).json({ error: 'Failed to fetch settings: ' + (err?.message || err) });
-    }
-  };
-
-  const handlePutSettings = async (req, res) => {
-    try {
-      const updated = await db.saveSettings(req.body || {});
-      res.json(updated);
-    } catch (err) {
-      res.status(500).json({ error: 'Failed to save settings to database: ' + (err?.message || err) });
-    }
-  };
-
-  server.get('/websiteSettings', requireConfiguredDatabase, handleGetSettings);
-  server.get('/api/websiteSettings', requireConfiguredDatabase, handleGetSettings);
-  server.put('/websiteSettings', requireConfiguredDatabase, requireAdmin, handlePutSettings);
-  server.put('/api/websiteSettings', requireConfiguredDatabase, requireAdmin, handlePutSettings);
-  server.post('/websiteSettings', requireConfiguredDatabase, requireAdmin, handlePutSettings);
-  server.post('/api/websiteSettings', requireConfiguredDatabase, requireAdmin, handlePutSettings);
-
-  // ---------- Jobs CRUD & Status Routes ----------
-  const handleGetJobs = async (req, res) => {
-    try {
-      const isAdminScope = req.query.scope === 'admin' && Boolean(getAdminFromReq(req));
-      let list = await db.listJobs();
-
-      if (!isAdminScope) {
-        list = list.filter((j) => isJobPubliclyAvailable(j));
-      } else if (req.query.status && req.query.status !== 'All') {
-        list = list.filter((j) => j.status === req.query.status);
-      }
-
-      const q = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
-      if (q) {
-        list = list.filter(
-          (j) =>
-            j.title.toLowerCase().includes(q) ||
-            j.description.toLowerCase().includes(q) ||
-            j.department.toLowerCase().includes(q) ||
-            j.location.toLowerCase().includes(q) ||
-            j.required_skills.some((s) => s.toLowerCase().includes(q))
-        );
-      }
-
-      if (req.query.category && req.query.category !== 'All Roles') {
-        list = list.filter((j) => j.department === req.query.category);
-      }
-      if (req.query.location && req.query.location !== 'All Locations') {
-        list = list.filter((j) => j.location.toLowerCase() === String(req.query.location).toLowerCase());
-      }
-      if (req.query.type && req.query.type !== 'All Types') {
-        list = list.filter((j) => j.employment_type === req.query.type);
-      }
-      if (req.query.experience && req.query.experience !== 'All Experience') {
-        list = list.filter((j) => matchesExperienceFilter(j.experience, req.query.experience));
-      }
-
-      const sortBy = req.query.sort || 'newest';
-      if (sortBy === 'newest') {
-        list.sort((a, b) => {
-          const ta = new Date(a.updated_at || a.created_at || 0).getTime();
-          const tb = new Date(b.updated_at || b.created_at || 0).getTime();
-          return tb - ta;
-        });
-      } else if (sortBy === 'salary_desc') {
-        list.sort((a, b) => (Number(b.salary_max) || 0) - (Number(a.salary_max) || 0));
-      } else if (sortBy === 'salary_asc') {
-        list.sort((a, b) => (Number(a.salary_min) || 0) - (Number(b.salary_min) || 0));
-      } else if (sortBy === 'title_asc') {
-        list.sort((a, b) => a.title.localeCompare(b.title));
-      }
-
-      if (req.query.page !== undefined) {
-        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
-        const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 9));
-        const total = list.length;
-        const totalPages = Math.max(1, Math.ceil(total / limit));
-        const items = list.slice((page - 1) * limit, page * limit);
-        return res.json({ items, total, page, limit, totalPages });
-      }
-
-      res.json(list);
-    } catch (err) {
-      res.status(500).json({ error: 'Failed to retrieve jobs from database: ' + (err?.message || err) });
-    }
-  };
-
-  const handleGetJobById = async (req, res) => {
-    try {
-      const job = await db.findJobByIdOrSlug(req.params.id);
-      if (!job) {
-        return res.status(404).json({ error: 'Job posting not found.' });
-      }
-
-      const isAdmin = Boolean(getAdminFromReq(req)) && req.query.scope === 'admin';
-      if (!isAdmin && !isJobPubliclyAvailable(job)) {
-        return res.status(404).json({
-          error: isJobExpired(job)
-            ? 'This job opening has expired and is no longer accepting applications.'
-            : 'This job posting is currently unavailable or closed.'
-        });
-      }
-
-      res.json(job);
-    } catch (err) {
-      res.status(500).json({ error: 'Failed to load job details: ' + (err?.message || err) });
-    }
-  };
-
-  const handleCreateJob = async (req, res) => {
-    try {
-      const incoming = req.body || {};
-      const nowIso = new Date().toISOString();
-      const existingJobs = await db.listJobs();
-
-      const baseSlug = slugifyTitle(incoming.title);
-      let uniqueJobId =
-        incoming.job_id && String(incoming.job_id).trim()
-          ? String(incoming.job_id).trim()
-          : `${baseSlug}-${Date.now().toString(36)}`;
-
-      if (existingJobs.some((j) => String(j.job_id) === uniqueJobId || String(j.id) === uniqueJobId)) {
-        uniqueJobId = `${baseSlug}-${Date.now().toString(36)}-${Math.floor(Math.random() * 1000)}`;
-      }
-
-      const incomingStatus = normalizeJobStatus(
-        incoming.status ?? incoming.jobStatus ?? incoming.job_status,
-        'Draft'
-      );
-
-      const candidate = normalizeJobRecord(
-        {
-          ...incoming,
-          id: incoming.id || `job_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-          job_id: uniqueJobId,
-          status: incomingStatus,
-          created_at: nowIso,
-          updated_at: nowIso
-        },
-        existingJobs.length,
-        { defaultStatus: incomingStatus }
-      );
-
-      const validation = validateJobPayload(candidate);
-      if (!validation.valid) {
-        return res.status(400).json({
-          error: Object.values(validation.errors)[0] || 'Invalid job data.',
-          validationErrors: validation.errors
-        });
-      }
-
-      const savedJob = await db.createJob(candidate);
-      res.status(201).json(savedJob);
-    } catch (err) {
-      res.status(500).json({ error: 'Failed to save job to database: ' + (err?.message || err) });
-    }
-  };
-
-  const handleUpdateJob = async (req, res) => {
-    try {
-      const existing = await db.findJobByIdOrSlug(req.params.id);
-      if (!existing) {
-        return res.status(404).json({ error: 'Job posting not found.' });
-      }
-
-      const updated = mergeJobUpdate(existing, req.body || {}, 0);
-      const validation = validateJobPayload(updated);
-      if (!validation.valid) {
-        return res.status(400).json({
-          error: Object.values(validation.errors)[0] || 'Invalid job update data.',
-          validationErrors: validation.errors
-        });
-      }
-
-      const savedJob = await db.updateJob(existing, updated);
-      res.json(savedJob);
-    } catch (err) {
-      res.status(500).json({ error: 'Failed to update job in database: ' + (err?.message || err) });
-    }
-  };
-
-  const handleStatusAction = (targetStatus) => async (req, res) => {
-    try {
-      const existing = await db.findJobByIdOrSlug(req.params.id);
-      if (!existing) {
-        return res.status(404).json({ error: 'Job posting not found.' });
-      }
-
-      const normalizedTarget = normalizeJobStatus(targetStatus, 'Draft');
-      const updated = mergeJobUpdate(
-        existing,
-        {
-          status: normalizedTarget,
-          archived_at: normalizedTarget === 'Archived' ? new Date().toISOString() : null
-        },
-        0
-      );
-
-      const savedJob = await db.updateJob(existing, updated);
-      res.json(savedJob);
-    } catch (err) {
-      res.status(500).json({ error: `Failed to set status to ${targetStatus}: ` + (err?.message || err) });
-    }
-  };
-
-  const handlePatchJobStatus = async (req, res) => {
-    const requestedStatus = req.body?.status ?? req.body?.jobStatus ?? req.body?.job_status;
-    const normalizedTarget = normalizeJobStatus(requestedStatus, null);
-    if (!normalizedTarget) {
-      return res.status(400).json({ error: 'Valid job status (Draft, Published, Closed, Archived) is required.' });
-    }
-    return handleStatusAction(normalizedTarget)(req, res);
-  };
-
-  const handleDeleteJob = async (req, res) => {
-    try {
-      const existing = await db.findJobByIdOrSlug(req.params.id);
-      if (!existing) {
-        return res.status(404).json({ error: 'Job posting not found.' });
-      }
-
-      await db.deleteJob(existing);
-      res.json({ deleted: true, id: existing.id, job_id: existing.job_id });
-    } catch (err) {
-      res.status(500).json({ error: 'Failed to delete job from database: ' + (err?.message || err) });
-    }
-  };
-
-  server.get('/jobs', requireConfiguredDatabase, handleGetJobs);
-  server.get('/api/jobs', requireConfiguredDatabase, handleGetJobs);
-  server.get('/jobs/:id', requireConfiguredDatabase, handleGetJobById);
-  server.get('/api/jobs/:id', requireConfiguredDatabase, handleGetJobById);
-
-  server.post('/jobs', requireConfiguredDatabase, requireAdmin, handleCreateJob);
-  server.post('/api/jobs', requireConfiguredDatabase, requireAdmin, handleCreateJob);
-  server.put('/jobs/:id', requireConfiguredDatabase, requireAdmin, handleUpdateJob);
-  server.put('/api/jobs/:id', requireConfiguredDatabase, requireAdmin, handleUpdateJob);
-  server.patch('/jobs/:id', requireConfiguredDatabase, requireAdmin, handleUpdateJob);
-  server.patch('/api/jobs/:id', requireConfiguredDatabase, requireAdmin, handleUpdateJob);
-  server.post('/jobs/:id/publish', requireConfiguredDatabase, requireAdmin, handleStatusAction('Published'));
-  server.post('/api/jobs/:id/publish', requireConfiguredDatabase, requireAdmin, handleStatusAction('Published'));
-  server.post('/jobs/:id/unpublish', requireConfiguredDatabase, requireAdmin, handleStatusAction('Draft'));
-  server.post('/api/jobs/:id/unpublish', requireConfiguredDatabase, requireAdmin, handleStatusAction('Draft'));
-  server.post('/jobs/:id/close', requireConfiguredDatabase, requireAdmin, handleStatusAction('Closed'));
-  server.post('/api/jobs/:id/close', requireConfiguredDatabase, requireAdmin, handleStatusAction('Closed'));
-  server.patch('/jobs/:id/status', requireConfiguredDatabase, requireAdmin, handlePatchJobStatus);
-  server.patch('/api/jobs/:id/status', requireConfiguredDatabase, requireAdmin, handlePatchJobStatus);
-  server.delete('/jobs/:id', requireConfiguredDatabase, requireAdmin, handleDeleteJob);
-  server.delete('/api/jobs/:id', requireConfiguredDatabase, requireAdmin, handleDeleteJob);
-
-  // ---------- Applications Routes ----------
-  const handleGetApplications = async (req, res) => {
-    try {
-      const list = await db.listApplications();
-      res.json(list);
-    } catch (err) {
-      res.status(500).json({ error: 'Failed to fetch applications from database: ' + (err?.message || err) });
-    }
-  };
-
-  const handleCreateApplication = async (req, res) => {
-    try {
-      const body = req.body || {};
-      const name = typeof body.name === 'string' ? body.name.trim() : '';
-      const email = typeof body.email === 'string' ? body.email.trim() : '';
-      const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
-      const role = typeof body.role === 'string' ? body.role.trim() : '';
-      const experience = typeof body.experience === 'string' ? body.experience.trim() : '';
-      const location = typeof body.location === 'string' ? body.location.trim() : '';
-      const noticeperiod = String(body.noticeperiod || body.noticePeriod || '').trim();
-
-      if (!name || !email || !phone || !role || !experience || !location || !noticeperiod) {
-        return res.status(400).json({ error: 'All required application fields must be provided.' });
-      }
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-        return res.status(400).json({ error: 'Please provide a valid email address.' });
-      }
-
-      let matchedJob = null;
-      if (body.job_id && body.job_id !== 'general-application') {
-        matchedJob = await db.findJobByIdOrSlug(body.job_id);
-        if (!matchedJob) {
-          return res.status(404).json({ error: 'The selected job opening could not be found.' });
-        }
-        if (!isJobPubliclyAvailable(matchedJob)) {
-          return res.status(403).json({
-            error: isJobExpired(matchedJob)
-              ? 'The application deadline for this position has passed.'
-              : 'Applications are closed for this position because it is not currently published.'
-          });
-        }
-      }
-
-      let resumeData = null;
-      if (typeof body.resume_data === 'string' && body.resume_data.startsWith('data:')) {
-        if (body.resume_data.length > 4_800_000) {
-          return res.status(400).json({ error: 'Resume file exceeds maximum allowed upload size.' });
-        }
-        resumeData = body.resume_data;
-      }
-
-      const nowIso = new Date().toISOString();
-      const appNumber = body.application_number || `KSHH-${Math.floor(100000 + Math.random() * 900000)}`;
-
-      const savedApp = await db.createApplication({
-        name,
-        phone,
-        email,
-        role: matchedJob ? matchedJob.title : role,
-        job_id: matchedJob ? matchedJob.job_id : null,
-        experience,
-        location,
-        currentctc: body.currentctc || body.currentCTC || '',
-        expectedctc: body.expectedctc || body.expectedCTC || '',
-        noticeperiod,
-        message: typeof body.message === 'string' ? body.message.trim() : '',
-        status: 'New',
-        application_number: appNumber,
-        resume_name: body.resume_name || body.resumeName || null,
-        resume_url: body.resume_url || null,
-        resume_data: resumeData,
+    const candidate = normalizeJobRecord(
+      {
+        ...incoming,
+        id: incoming.id || `job_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+        job_id: uniqueJobId,
+        status: incoming.status || 'Draft',
         created_at: nowIso,
         updated_at: nowIso
+      },
+      store.jobs.length
+    );
+
+    const validation = validateJobPayload(candidate);
+    if (!validation.valid) {
+      return res.status(400).json({
+        error: Object.values(validation.errors)[0] || 'Invalid job data.',
+        validationErrors: validation.errors
       });
+    }
 
-      res.status(201).json({
-        id: savedApp.id,
-        application_number: savedApp.application_number,
-        role: savedApp.role,
-        job_id: savedApp.job_id,
-        status: savedApp.status,
-        created_at: savedApp.created_at
+    store.jobs.unshift(candidate);
+    await writeStore(store);
+    await syncJobToSupabase('create', candidate);
+
+    res.status(201).json(candidate);
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to create job: ' + (err?.message || err) });
+  }
+};
+
+const handleUpdateJob = async (req, res) => {
+  try {
+    const store = await readStore();
+    const idx = findJobIndex(store.jobs, req.params.id);
+    if (idx === -1) {
+      return res.status(404).json({ error: 'Job posting not found.' });
+    }
+
+    const existing = store.jobs[idx];
+    const incoming = req.body || {};
+
+    // Preserve immutable primary id and created_at; strip archived_at when explicitly unarchiving
+    const mergedRaw = {
+      ...existing,
+      ...incoming,
+      id: existing.id,
+      job_id: incoming.job_id || existing.job_id || existing.id,
+      created_at: existing.created_at || incoming.created_at || new Date().toISOString(),
+      updated_at: new Date().toISOString()
+    };
+
+    if (incoming.archived_at === null || (incoming.status && incoming.status !== 'Archived' && !('archived_at' in incoming))) {
+      delete mergedRaw.archived_at;
+    }
+
+    const updated = normalizeJobRecord(mergedRaw, idx);
+    const validation = validateJobPayload(updated);
+    if (!validation.valid) {
+      return res.status(400).json({
+        error: Object.values(validation.errors)[0] || 'Invalid job update data.',
+        validationErrors: validation.errors
       });
-    } catch (err) {
-      res.status(500).json({ error: 'Failed to submit application to database: ' + (err?.message || err) });
     }
-  };
 
-  const handleUpdateApplication = async (req, res) => {
-    try {
-      const nextStatus = req.body?.status;
-      if (nextStatus && !VALID_APP_STATUSES.includes(nextStatus)) {
-        return res.status(400).json({ error: 'Invalid application status.' });
-      }
-      const updated = await db.updateApplication(req.params.id, req.body || {});
-      if (!updated) {
-        return res.status(404).json({ error: 'Application not found.' });
-      }
-      res.json(updated);
-    } catch (err) {
-      res.status(500).json({ error: 'Failed to update application: ' + (err?.message || err) });
+    store.jobs[idx] = updated;
+    await writeStore(store);
+    await syncJobToSupabase('update', updated, updated.job_id);
+
+    res.json(updated);
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to update job: ' + (err?.message || err) });
+  }
+};
+
+const handleStatusAction = (targetStatus) => async (req, res) => {
+  try {
+    const store = await readStore();
+    const idx = findJobIndex(store.jobs, req.params.id);
+    if (idx === -1) {
+      return res.status(404).json({ error: 'Job posting not found.' });
     }
-  };
 
-  const handleDownloadApplicationResume = async (req, res) => {
-    try {
-      const app = await db.findApplicationById(req.params.id);
-      if (!app) {
-        return res.status(404).json({ error: 'Application not found.' });
+    const existing = { ...store.jobs[idx] };
+    delete existing.archived_at;
+    existing.status = targetStatus;
+    existing.updated_at = new Date().toISOString();
+
+    const updated = normalizeJobRecord(existing, idx);
+    store.jobs[idx] = updated;
+    await writeStore(store);
+    await syncJobToSupabase('update', updated, updated.job_id);
+
+    res.json(updated);
+  } catch (err) {
+    res.status(500).json({ error: `Failed to set status to ${targetStatus}: ` + (err?.message || err) });
+  }
+};
+
+const handleDeleteJob = async (req, res) => {
+  try {
+    const store = await readStore();
+    const idx = findJobIndex(store.jobs, req.params.id);
+    if (idx === -1) {
+      return res.status(404).json({ error: 'Job posting not found.' });
+    }
+
+    const removed = store.jobs[idx];
+    // Remove only the job record; existing applications remain preserved for compliance/audit
+    store.jobs.splice(idx, 1);
+    await writeStore(store);
+    await syncJobToSupabase('delete', null, removed.job_id || removed.id);
+
+    res.json({ deleted: true, id: removed.id, job_id: removed.job_id });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to delete job: ' + (err?.message || err) });
+  }
+};
+
+server.get('/jobs', handleGetJobs);
+server.get('/api/jobs', handleGetJobs);
+server.get('/jobs/:id', handleGetJobById);
+server.get('/api/jobs/:id', handleGetJobById);
+
+server.post('/jobs', requireAdmin, handleCreateJob);
+server.post('/api/jobs', requireAdmin, handleCreateJob);
+server.put('/jobs/:id', requireAdmin, handleUpdateJob);
+server.put('/api/jobs/:id', requireAdmin, handleUpdateJob);
+server.patch('/jobs/:id', requireAdmin, handleUpdateJob);
+server.patch('/api/jobs/:id', requireAdmin, handleUpdateJob);
+server.post('/jobs/:id/publish', requireAdmin, handleStatusAction('Published'));
+server.post('/api/jobs/:id/publish', requireAdmin, handleStatusAction('Published'));
+server.post('/jobs/:id/unpublish', requireAdmin, handleStatusAction('Draft'));
+server.post('/api/jobs/:id/unpublish', requireAdmin, handleStatusAction('Draft'));
+server.post('/jobs/:id/close', requireAdmin, handleStatusAction('Closed'));
+server.post('/api/jobs/:id/close', requireAdmin, handleStatusAction('Closed'));
+server.delete('/jobs/:id', requireAdmin, handleDeleteJob);
+server.delete('/api/jobs/:id', requireAdmin, handleDeleteJob);
+
+// ---------- Applications Routes ----------
+const VALID_APP_STATUSES = ['New', 'Pipeline', 'Shortlisted', 'Interview', 'Selected', 'Rejected', 'Hired'];
+
+const handleGetApplications = async (req, res) => {
+  try {
+    const store = await readStore();
+    const sorted = [...store.applications].sort((a, b) => {
+      const ta = new Date(a.created_at || a.dateApplied || 0).getTime();
+      const tb = new Date(b.created_at || b.dateApplied || 0).getTime();
+      return tb - ta;
+    });
+    res.json(sorted);
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to fetch applications.' });
+  }
+};
+
+const handleCreateApplication = async (req, res) => {
+  try {
+    const body = req.body || {};
+    const name = typeof body.name === 'string' ? body.name.trim() : '';
+    const email = typeof body.email === 'string' ? body.email.trim() : '';
+    const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
+    const role = typeof body.role === 'string' ? body.role.trim() : '';
+    const experience = typeof body.experience === 'string' ? body.experience.trim() : '';
+    const location = typeof body.location === 'string' ? body.location.trim() : '';
+    const noticeperiod = String(body.noticeperiod || body.noticePeriod || '').trim();
+
+    if (!name || !email || !phone || !role || !experience || !location || !noticeperiod) {
+      return res.status(400).json({ error: 'All required application fields must be provided.' });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Please provide a valid email address.' });
+    }
+
+    const store = await readStore();
+    let matchedJob = null;
+
+    if (body.job_id && body.job_id !== 'general-application') {
+      const idx = findJobIndex(store.jobs, body.job_id);
+      if (idx === -1) {
+        return res.status(404).json({ error: 'The selected job opening could not be found.' });
       }
+      matchedJob = normalizeJobRecord(store.jobs[idx], idx);
+      if (!isJobPubliclyAvailable(matchedJob)) {
+        return res.status(403).json({
+          error: isJobExpired(matchedJob)
+            ? 'The application deadline for this position has passed.'
+            : 'Applications are closed for this position because it is not currently published.'
+        });
+      }
+    }
 
-      const fileObj = await db.downloadResume(app);
-      if (fileObj) {
-        const safeName = fileObj.filename.replace(/[^a-zA-Z0-9._-]/g, '_');
-        res.setHeader('Content-Type', fileObj.mime);
+    // Validate resume data size if attached inline (<= 3.5 MB base64)
+    let resumeData = null;
+    if (typeof body.resume_data === 'string' && body.resume_data.startsWith('data:')) {
+      if (body.resume_data.length > 4_800_000) {
+        return res.status(400).json({ error: 'Resume file exceeds maximum allowed upload size.' });
+      }
+      resumeData = body.resume_data;
+    }
+
+    const numericIds = store.applications
+      .map((a) => Number(a.id))
+      .filter((n) => Number.isFinite(n));
+    const nextId = numericIds.length > 0 ? Math.max(...numericIds) + 1 : 1;
+    const nowIso = new Date().toISOString();
+    const appNumber = body.application_number || `KSHH-${Math.floor(100000 + Math.random() * 900000)}`;
+
+    const newApp = {
+      id: nextId,
+      name,
+      phone,
+      email,
+      role: matchedJob ? matchedJob.title : role,
+      job_id: matchedJob ? matchedJob.job_id : (body.job_id || null),
+      experience,
+      location,
+      currentctc: body.currentctc || body.currentCTC || '',
+      expectedctc: body.expectedctc || body.expectedCTC || '',
+      noticeperiod,
+      message: typeof body.message === 'string' ? body.message.trim() : '',
+      status: 'New',
+      application_number: appNumber,
+      resume_name: body.resume_name || body.resumeName || null,
+      resumeName: body.resume_name || body.resumeName || null,
+      resume_url: body.resume_url || null,
+      resume_data: resumeData,
+      created_at: nowIso,
+      dateApplied: nowIso
+    };
+
+    store.applications.unshift(newApp);
+    await writeStore(store);
+
+    res.status(201).json({
+      id: newApp.id,
+      application_number: newApp.application_number,
+      role: newApp.role,
+      job_id: newApp.job_id,
+      status: newApp.status,
+      created_at: newApp.created_at
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to submit application: ' + (err?.message || err) });
+  }
+};
+
+const handleUpdateApplication = async (req, res) => {
+  try {
+    const store = await readStore();
+    const targetId = String(req.params.id);
+    const idx = store.applications.findIndex((a) => String(a.id) === targetId);
+    if (idx === -1) {
+      return res.status(404).json({ error: 'Application not found.' });
+    }
+
+    const nextStatus = req.body?.status;
+    if (nextStatus && !VALID_APP_STATUSES.includes(nextStatus)) {
+      return res.status(400).json({ error: 'Invalid application status.' });
+    }
+
+    store.applications[idx] = {
+      ...store.applications[idx],
+      ...req.body,
+      id: store.applications[idx].id,
+      updated_at: new Date().toISOString()
+    };
+
+    await writeStore(store);
+    res.json(store.applications[idx]);
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to update application.' });
+  }
+};
+
+const handleDownloadApplicationResume = async (req, res) => {
+  try {
+    const store = await readStore();
+    const targetId = String(req.params.id);
+    const app = store.applications.find((a) => String(a.id) === targetId);
+    if (!app) {
+      return res.status(404).json({ error: 'Application not found.' });
+    }
+    if (app.resume_data && app.resume_data.startsWith('data:')) {
+      const match = app.resume_data.match(/^data:([^;]+);base64,(.+)$/);
+      if (match) {
+        const mime = match[1];
+        const buf = Buffer.from(match[2], 'base64');
+        const safeName = (app.resume_name || app.resumeName || 'resume.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
+        res.setHeader('Content-Type', mime);
         res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
-        return res.send(fileObj.buffer);
+        return res.send(buf);
       }
-
-      if (app.resume_url && !app.resume_url.startsWith('storage://')) {
-        return res.redirect(app.resume_url);
-      }
-      return res.status(404).json({ error: 'No resume file stored for this application.' });
-    } catch (err) {
-      res.status(500).json({ error: 'Failed to retrieve resume: ' + (err?.message || err) });
     }
-  };
-
-  server.get('/applications', requireConfiguredDatabase, requireAdmin, handleGetApplications);
-  server.get('/api/applications', requireConfiguredDatabase, requireAdmin, handleGetApplications);
-  server.post('/applications', requireConfiguredDatabase, handleCreateApplication);
-  server.post('/api/applications', requireConfiguredDatabase, handleCreateApplication);
-  server.patch('/applications/:id', requireConfiguredDatabase, requireAdmin, handleUpdateApplication);
-  server.patch('/api/applications/:id', requireConfiguredDatabase, requireAdmin, handleUpdateApplication);
-  server.put('/applications/:id', requireConfiguredDatabase, requireAdmin, handleUpdateApplication);
-  server.put('/api/applications/:id', requireConfiguredDatabase, requireAdmin, handleUpdateApplication);
-  server.get('/applications/:id/resume', requireConfiguredDatabase, requireAdmin, handleDownloadApplicationResume);
-  server.get('/api/applications/:id/resume', requireConfiguredDatabase, requireAdmin, handleDownloadApplicationResume);
-
-  // ---------- Protected Recruiters & Interviews ----------
-  const handleGetCollection = (tableName) => async (req, res) => {
-    try {
-      const rows = await db.listCollection(tableName);
-      res.json(rows);
-    } catch (err) {
-      res.status(500).json({ error: `Failed to fetch ${tableName}: ` + (err?.message || err) });
+    if (app.resume_url) {
+      return res.redirect(app.resume_url);
     }
-  };
+    return res.status(404).json({ error: 'No resume file stored for this application.' });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to retrieve resume.' });
+  }
+};
 
-  server.get('/recruiters', requireConfiguredDatabase, requireAdmin, handleGetCollection('recruiters'));
-  server.get('/api/recruiters', requireConfiguredDatabase, requireAdmin, handleGetCollection('recruiters'));
-  server.get('/interviews', requireConfiguredDatabase, requireAdmin, handleGetCollection('interviews'));
-  server.get('/api/interviews', requireConfiguredDatabase, requireAdmin, handleGetCollection('interviews'));
+server.get('/applications', requireAdmin, handleGetApplications);
+server.get('/api/applications', requireAdmin, handleGetApplications);
+server.post('/applications', handleCreateApplication);
+server.post('/api/applications', handleCreateApplication);
+server.patch('/applications/:id', requireAdmin, handleUpdateApplication);
+server.patch('/api/applications/:id', requireAdmin, handleUpdateApplication);
+server.put('/applications/:id', requireAdmin, handleUpdateApplication);
+server.put('/api/applications/:id', requireAdmin, handleUpdateApplication);
+server.get('/applications/:id/resume', requireAdmin, handleDownloadApplicationResume);
+server.get('/api/applications/:id/resume', requireAdmin, handleDownloadApplicationResume);
 
-  return server;
-}
+// ---------- Protected Recruiters & Interviews ----------
+const handleGetCollection = (key) => async (req, res) => {
+  try {
+    const store = await readStore();
+    res.json(store[key] || []);
+  } catch (err) {
+    res.status(500).json({ error: `Failed to fetch ${key}.` });
+  }
+};
 
-const server = createApiServer();
+server.get('/recruiters', requireAdmin, handleGetCollection('recruiters'));
+server.get('/api/recruiters', requireAdmin, handleGetCollection('recruiters'));
+server.get('/interviews', requireAdmin, handleGetCollection('interviews'));
+server.get('/api/interviews', requireAdmin, handleGetCollection('interviews'));
+
+// Fallback json-server router for any other routes
+server.use('/api', router);
+server.use(router);
+
 export default server;
